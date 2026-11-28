@@ -32,6 +32,7 @@ from bs4 import BeautifulSoup
 import xml.etree.ElementTree as ET
 import sqlite3
 import csv
+from decimal import Decimal, InvalidOperation
 
 # Load .env file locally
 load_dotenv()
@@ -115,7 +116,13 @@ STAKE_DISPLAY_SIZE = 10
 STAKE_MAX_PAGES = 100
 STAKE_ADMIN_ID = 488015447417946151
 STAKE_ROLE_ID = 1569886974330937455
-
+STAKE_MAIN_LB_CHANNEL_ID = 1576232836212719736
+STAKE_MAIN_LB_VIEW = None
+STAKE_RACE_ANNOUNCEMENT_CHANNEL_ID = 1158852103863795723
+STAKE_RACE_DISPLAY_SIZE = 5
+STAKE_RACE_ROLE_ID = 1569886974330937455
+STAKE_RACE_ADMIN_ID = 488015447417946151
+STAKE_RACE_TIMEZONE = timezone.utc
 
 # Load Kick OAuth token
 KICK_TOKEN_PATH = "kick_token.json"
@@ -5358,6 +5365,21 @@ async def on_ready():
     else:
         print("⏩ Tax loop already running, skipping start.")
 
+
+    # Start automatic main Stake leaderboard
+    await init_stake_main_leaderboard_db()
+
+    if not stake_main_leaderboard_updater.is_running():
+        stake_main_leaderboard_updater.start()
+        print("▶️ Main Stake leaderboard updater started")
+
+    await init_stake_wager_races_db()
+
+    if not wager_race_winner_checker.is_running():
+        wager_race_winner_checker.start()
+        print("🏁 Wager Race winner checker started")
+
+
     try:
         await bot.tree.sync()
         print("✅ Slash commands synced.")
@@ -5753,6 +5775,14 @@ async def fetch_stake_monthly_leaderboard():
     return all_players, last_updated
 
 
+def mask_stake_username(username):
+    username = str(username).strip()
+
+    if len(username) <= 3:
+        return "*" * len(username)
+
+    return "*" * (len(username) - 3) + username[-3:]
+
 # ============================================================
 # LEADERBOARD EMBED
 # ============================================================
@@ -5796,7 +5826,7 @@ def create_stake_leaderboard_embed(
             start=start + 1
         ):
 
-            username = player["username"]
+            username = mask_stake_username(player["username"])
             wager = player["wager"]
 
             leaderboard_text.append(
@@ -5826,25 +5856,22 @@ def create_stake_leaderboard_embed(
     return embed
 
 
+
 # ============================================================
-# PAGINATION VIEW
+# PERSISTENT MAIN STAKE LEADERBOARD VIEW
 # ============================================================
 
 class StakeLeaderboardView(discord.ui.View):
 
-    def __init__(
-        self,
-        players,
-        last_updated,
-        author_id
-    ):
+    def __init__(self, players, last_updated, page=0):
 
-        super().__init__(timeout=180)
+        super().__init__(timeout=None)
 
         self.players = players
         self.last_updated = last_updated
-        self.author_id = author_id
-        self.page = 0
+        self.page = page
+
+        self.user_cooldowns = {}
 
         self.total_pages = max(
             1,
@@ -5857,25 +5884,38 @@ class StakeLeaderboardView(discord.ui.View):
 
     def update_buttons(self):
 
-        self.previous_button.disabled = (
-            self.page <= 0
+        self.total_pages = max(
+            1,
+            (
+                len(self.players) + STAKE_DISPLAY_SIZE - 1
+            ) // STAKE_DISPLAY_SIZE
         )
 
-        self.next_button.disabled = (
-            self.page >= self.total_pages - 1
+        self.page = max(
+            0,
+            min(self.page, self.total_pages - 1)
         )
+
+        self.previous_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= self.total_pages - 1
 
     async def interaction_check(self, interaction):
 
-        if interaction.user.id != self.author_id:
+        now = asyncio.get_running_loop().time()
+        user_id = interaction.user.id
+
+        last_click = self.user_cooldowns.get(user_id, 0)
+
+        if now - last_click < 3:
 
             await interaction.response.send_message(
-                "Only the person who started this leaderboard "
-                "can use these buttons.",
+                "⏳ Please wait 3 seconds before using the buttons again.",
                 ephemeral=True
             )
 
             return False
+
+        self.user_cooldowns[user_id] = now
 
         return True
 
@@ -5897,13 +5937,10 @@ class StakeLeaderboardView(discord.ui.View):
     @discord.ui.button(
         label="Previous",
         style=discord.ButtonStyle.secondary,
-        emoji="⬅️"
+        emoji="⬅️",
+        custom_id="stake_main_leaderboard_previous"
     )
-    async def previous_button(
-        self,
-        interaction,
-        button
-    ):
+    async def previous_button(self, interaction, button):
 
         if self.page > 0:
             self.page -= 1
@@ -5913,80 +5950,16 @@ class StakeLeaderboardView(discord.ui.View):
     @discord.ui.button(
         label="Next",
         style=discord.ButtonStyle.primary,
-        emoji="➡️"
+        emoji="➡️",
+        custom_id="stake_main_leaderboard_next"
     )
-    async def next_button(
-        self,
-        interaction,
-        button
-    ):
+    async def next_button(self, interaction, button):
 
         if self.page < self.total_pages - 1:
             self.page += 1
 
         await self.update_message(interaction)
 
-
-# ============================================================
-# SLASH COMMAND
-# /stake_monthly_leaderboard
-# ============================================================
-
-@bot.tree.command(
-    name="stake_monthly_leaderboard",
-    description="Show the current month's Stake wager leaderboard."
-)
-async def stake_monthly_leaderboard(
-    interaction: discord.Interaction
-):
-
-    await interaction.response.defer(
-        thinking=True
-    )
-
-    try:
-
-        players, last_updated = (
-            await fetch_stake_monthly_leaderboard()
-        )
-
-        if not players:
-
-            await interaction.followup.send(
-                "No Stake leaderboard players were found."
-            )
-
-            return
-
-        view = StakeLeaderboardView(
-            players=players,
-            last_updated=last_updated,
-            author_id=interaction.user.id
-        )
-
-        embed = create_stake_leaderboard_embed(
-            players,
-            0,
-            last_updated
-        )
-
-        await interaction.followup.send(
-            embed=embed,
-            view=view
-        )
-
-    except Exception as error:
-
-        print(
-            "[STAKE LEADERBOARD ERROR]",
-            repr(error)
-        )
-
-        await interaction.followup.send(
-            "❌ Unable to load the Stake leaderboard.\n"
-            f"Error: {str(error)[:1000]}",
-            ephemeral=True
-        )
 
 # ============================================================
 # STAKE REFERRAL REGISTRATION
@@ -6163,43 +6136,29 @@ async def stake_referrals(
         )
 
 
-
 # ============================================================
-# STAKE WAGER RACES LEADERBOARD
-# MONTHLY TEST VERSION
+# WAGER RACE LEADERBOARD EMBEDS
 # ============================================================
 
-STAKE_RACE_DISPLAY_SIZE = 5
+def create_wager_race_header(race, last_updated):
 
+    prizes = [
+        Decimal(value)
+        for value in json.loads(race["prizes"])
+    ]
 
-# ============================================================
-# CREATE WAGER RACE HEADER EMBED
-# ============================================================
-
-def create_wager_race_header(last_updated):
+    total_prize_pool = sum(prizes)
 
     embed = discord.Embed(
-        title="$100 FLASH WAGER RACE",
+        title=f"🏆 ${total_prize_pool:,.2f} WAGER RACE",
         description=(
-            "**Minimum $20 USD deposit**\n\n"
-            "🏆 **PRIZE POOL**\n\n"
-            "🥇 **1st Place — $60**\n"
-            "🥈 **2nd Place — $20**\n"
-            "🥉 **3rd Place — $20**"
+            "**Wager Race Leaderboard**\n\n"
+            f"📅 **Start:** {format_wager_race_date(race['start_date'])}\n"
+            f"📅 **End:** {format_wager_race_date(race['end_date'])}\n\n"
+            f"**🏅 Prizes**\n"
+            f"{format_wager_race_prizes(prizes)}"
         ),
         color=discord.Color.gold()
-    )
-
-    embed.add_field(
-        name="Competition Period",
-        value="Current Month",
-        inline=True
-    )
-
-    embed.add_field(
-        name="Eligible Players",
-        value="Stake Role Members",
-        inline=True
     )
 
     embed.add_field(
@@ -6209,15 +6168,11 @@ def create_wager_race_header(last_updated):
     )
 
     embed.set_footer(
-        text="Stake Monthly Wager Race"
+        text="Wager Race • Only registered Stake role members are eligible"
     )
 
     return embed
 
-
-# ============================================================
-# CREATE INDIVIDUAL PLAYER EMBEDS
-# ============================================================
 
 def create_wager_race_player_embed(
     player,
@@ -6230,62 +6185,30 @@ def create_wager_race_player_embed(
 
     embed = discord.Embed(
         title=f"#{rank} — {member.display_name}",
-        description=member.mention,
+        description=(
+            f"**Discord:** {member.mention}\n"
+            f"**Stake Username:** `{player['username']}`\n\n"
+            f"💰 **Wager:** ${player['wager']:,.2f}"
+        ),
         color=discord.Color.gold()
     )
 
-    # Actual Discord avatar
-    embed.set_thumbnail(
-        url=member.display_avatar.url
-    )
-
-    embed.add_field(
-        name="Stake Username",
-        value=f"`{player['username']}`",
-        inline=True
-    )
-
-    embed.add_field(
-        name="Total Wager",
-        value=f"**${player['wager']:,.2f}**",
-        inline=True
-    )
-
-    if rank == 1:
-        embed.add_field(
-            name="Position",
-            value="🥇 1st Place",
-            inline=False
-        )
-
-    elif rank == 2:
-        embed.add_field(
-            name="Position",
-            value="🥈 2nd Place",
-            inline=False
-        )
-
-    elif rank == 3:
-        embed.add_field(
-            name="Position",
-            value="🥉 3rd Place",
-            inline=False
+    if member.display_avatar:
+        embed.set_thumbnail(
+            url=member.display_avatar.url
         )
 
     embed.set_footer(
-        text=f"Wager Race • Page {page + 1}/{total_pages}"
+        text=f"Page {page + 1}/{total_pages}"
     )
 
     return embed
 
 
-# ============================================================
-# CREATE ALL EMBEDS FOR CURRENT PAGE
-# ============================================================
-
 def create_wager_race_embeds(
     players,
     page,
+    race,
     last_updated
 ):
 
@@ -6293,82 +6216,80 @@ def create_wager_race_embeds(
 
     total_pages = max(
         1,
-        (
-            total_players + STAKE_RACE_DISPLAY_SIZE - 1
-        ) // STAKE_RACE_DISPLAY_SIZE
+        (total_players + STAKE_RACE_DISPLAY_SIZE - 1)
+        // STAKE_RACE_DISPLAY_SIZE
     )
 
-    start = page * STAKE_RACE_DISPLAY_SIZE
+    page = max(0, min(page, total_pages - 1))
 
+    start = page * STAKE_RACE_DISPLAY_SIZE
     end = start + STAKE_RACE_DISPLAY_SIZE
 
     page_players = players[start:end]
 
-    # First embed is always the prize/header embed
     embeds = [
-        create_wager_race_header(last_updated)
+        create_wager_race_header(race, last_updated)
     ]
 
-    if not page_players:
+    for index, player in enumerate(
+        page_players,
+        start=start + 1
+    ):
 
-        empty_embed = discord.Embed(
-            description=(
-                "No registered Stake role members "
-                "with matching leaderboard entries were found."
-            ),
-            color=discord.Color.dark_grey()
-        )
-
-        embeds.append(empty_embed)
-
-    else:
-
-        for index, player in enumerate(
-            page_players,
-            start=start + 1
-        ):
-
-            embeds.append(
-                create_wager_race_player_embed(
-                    player=player,
-                    rank=index,
-                    page=page,
-                    total_pages=total_pages
-                )
+        embeds.append(
+            create_wager_race_player_embed(
+                player,
+                index,
+                page,
+                total_pages
             )
+        )
 
     return embeds
 
-
 # ============================================================
-# WAGER RACE PAGINATION
+# WAGER RACE LEADERBOARD PAGINATION
 # ============================================================
 
 class WagerRaceLeaderboardView(discord.ui.View):
 
-    def __init__(self, players, last_updated):
+    def __init__(
+        self,
+        players,
+        race,
+        last_updated
+    ):
 
         super().__init__(timeout=300)
 
         self.players = players
+        self.race = race
         self.last_updated = last_updated
 
         self.page = 0
 
         self.total_pages = max(
             1,
-            (
-                len(players) + STAKE_RACE_DISPLAY_SIZE - 1
-            ) // STAKE_RACE_DISPLAY_SIZE
+            (len(players) + STAKE_RACE_DISPLAY_SIZE - 1)
+            // STAKE_RACE_DISPLAY_SIZE
         )
 
         self.update_buttons()
 
     def update_buttons(self):
 
-        self.previous_button.disabled = (
-            self.page <= 0
+        self.total_pages = max(
+            1,
+            (len(self.players) + STAKE_RACE_DISPLAY_SIZE - 1)
+            // STAKE_RACE_DISPLAY_SIZE
         )
+
+        self.page = max(
+            0,
+            min(self.page, self.total_pages - 1)
+        )
+
+        self.previous_button.disabled = self.page <= 0
 
         self.next_button.disabled = (
             self.page >= self.total_pages - 1
@@ -6381,6 +6302,7 @@ class WagerRaceLeaderboardView(discord.ui.View):
         embeds = create_wager_race_embeds(
             self.players,
             self.page,
+            self.race,
             self.last_updated
         )
 
@@ -6391,13 +6313,13 @@ class WagerRaceLeaderboardView(discord.ui.View):
 
     @discord.ui.button(
         label="Previous",
-        emoji="⬅️",
-        style=discord.ButtonStyle.secondary
+        style=discord.ButtonStyle.secondary,
+        emoji="⬅️"
     )
     async def previous_button(
         self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button
+        interaction,
+        button
     ):
 
         if self.page > 0:
@@ -6407,13 +6329,13 @@ class WagerRaceLeaderboardView(discord.ui.View):
 
     @discord.ui.button(
         label="Next",
-        emoji="➡️",
-        style=discord.ButtonStyle.primary
+        style=discord.ButtonStyle.primary,
+        emoji="➡️"
     )
     async def next_button(
         self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button
+        interaction,
+        button
     ):
 
         if self.page < self.total_pages - 1:
@@ -6423,157 +6345,144 @@ class WagerRaceLeaderboardView(discord.ui.View):
 
 
 # ============================================================
-# SLASH COMMAND
-# /wager_races_leaderboard
+# WAGER RACE LEADERBOARD COMMAND
 # ============================================================
 
 @bot.tree.command(
     name="wager_races_leaderboard",
-    description="Show the monthly wager race leaderboard for Stake role members."
+    description="View the current Wager Race leaderboard"
 )
 async def wager_races_leaderboard(
     interaction: discord.Interaction
 ):
 
-    if interaction.guild is None:
-
-        await interaction.response.send_message(
-            "This command can only be used inside a Discord server.",
-            ephemeral=True
-        )
-
-        return
-
-    await interaction.response.defer(
-        thinking=True
-    )
-
-    guild = interaction.guild
+    await interaction.response.defer()
 
     try:
 
         # ----------------------------------------------------
-        # 1. Find Stake role
+        # CHECK FOR ACTIVE RACE
         # ----------------------------------------------------
 
-        stake_role = guild.get_role(STAKE_ROLE_ID)
+        race = await get_active_wager_race()
 
-        if stake_role is None:
+        if not race:
 
             await interaction.followup.send(
-                "❌ The Stake role was not found in this server.",
-                ephemeral=True
+                "🏁 **There is currently no active Wager Race!**\n\n"
+                "Stay tuned for the next competition. "
+                "Get ready to wager and compete for the prizes! 🎉"
             )
 
             return
 
         # ----------------------------------------------------
-        # 2. Fetch current monthly Stake leaderboard
+        # FETCH STAKE DATA FOR THE RACE DATE RANGE
         # ----------------------------------------------------
 
-        stake_players, last_updated = (
-            await fetch_stake_monthly_leaderboard()
+        players, last_updated = (
+            await fetch_stake_wager_race_leaderboard(
+                race["start_date"],
+                race["end_date"]
+            )
         )
 
-        # Build username lookup
-        stake_lookup = {}
-
-        for player in stake_players:
-
-            username_key = (
-                player["username"].strip().casefold()
-            )
-
-            if not username_key:
-                continue
-
-            # Keep highest value if API contains duplicate rows
-            if (
-                username_key not in stake_lookup
-                or player["wager"] > stake_lookup[username_key]
-            ):
-
-                stake_lookup[username_key] = player["wager"]
+        username_to_wager = {
+            player["username"].strip().casefold(): player["wager"]
+            for player in players
+        }
 
         # ----------------------------------------------------
-        # 3. Load registered Discord-to-Stake mappings
+        # GET REGISTERED STAKE REFERRALS
         # ----------------------------------------------------
 
         await init_stake_referrals_db()
 
         async with aiosqlite.connect(DB_PATH) as db:
 
-            cursor = await db.execute("""
+            async with db.execute("""
                 SELECT discord_user_id, stake_username
                 FROM stake_referrals
-            """)
+            """) as cursor:
 
-            registrations = await cursor.fetchall()
+                referral_rows = await cursor.fetchall()
 
-        registered_users = {
-            int(discord_id): stake_username
-            for discord_id, stake_username in registrations
+        referral_map = {
+            int(user_id): stake_username.strip()
+            for user_id, stake_username in referral_rows
         }
 
         # ----------------------------------------------------
-        # 4. Fetch Discord members and check Stake role
+        # FILTER STAKE ROLE MEMBERS
         # ----------------------------------------------------
 
-        eligible_players = []
+        guild_obj = interaction.guild
 
-        async for member in guild.fetch_members(limit=None):
+        if guild_obj is None:
+            await interaction.followup.send(
+                "❌ This command can only be used inside the server."
+            )
+            return
 
-            # Only members with Stake role
-            if stake_role not in member.roles:
+        role = guild_obj.get_role(STAKE_RACE_ROLE_ID)
+
+        if role is None:
+            await interaction.followup.send(
+                "❌ The Stake role could not be found. "
+                "Please check the configured role ID."
+            )
+            return
+
+        ranked_players = []
+
+        async for member in guild_obj.fetch_members(limit=None):
+
+            if role not in member.roles:
                 continue
 
-            # Must be registered in our database
-            stake_username = registered_users.get(member.id)
+            stake_username = referral_map.get(member.id)
 
             if not stake_username:
                 continue
 
-            username_key = stake_username.strip().casefold()
+            username_key = stake_username.casefold()
 
-            # Must exist on Stake leaderboard
-            if username_key not in stake_lookup:
+            wager = username_to_wager.get(username_key)
+
+            if wager is None:
                 continue
 
-            wager_amount = stake_lookup[username_key]
-
-            eligible_players.append({
+            ranked_players.append({
                 "member": member,
                 "username": stake_username,
-                "wager": wager_amount
+                "wager": wager
             })
 
         # ----------------------------------------------------
-        # 5. Sort eligible members by wager
+        # SORT PLAYERS BY WAGER
         # ----------------------------------------------------
 
-        eligible_players.sort(
+        ranked_players.sort(
             key=lambda player: player["wager"],
             reverse=True
         )
 
         # ----------------------------------------------------
-        # 6. Create leaderboard
+        # CREATE LEADERBOARD
         # ----------------------------------------------------
 
         view = WagerRaceLeaderboardView(
-            players=eligible_players,
-            last_updated=last_updated
+            ranked_players,
+            race,
+            last_updated
         )
 
         embeds = create_wager_race_embeds(
-            players=eligible_players,
-            page=0,
-            last_updated=last_updated
+            ranked_players,
+            0,
+            race,
+            last_updated
         )
-
-        # ----------------------------------------------------
-        # 7. Send leaderboard
-        # ----------------------------------------------------
 
         await interaction.followup.send(
             embeds=embeds,
@@ -6581,36 +6490,1111 @@ async def wager_races_leaderboard(
         )
 
         print(
-            f"[WAGER RACE] Loaded {len(eligible_players)} "
-            f"eligible players in {guild.name}"
-        )
-
-    except discord.Forbidden:
-
-        await interaction.followup.send(
-            "❌ I cannot retrieve the server member list. "
-            "Please enable the Server Members Intent "
-            "in the Discord Developer Portal.",
-            ephemeral=True
+            "[WAGER RACE LEADERBOARD]",
+            f"Race ID: {race['id']}",
+            f"Period: {race['start_date']} to {race['end_date']}",
+            f"Eligible players: {len(ranked_players)}"
         )
 
     except Exception as error:
 
         print(
-            "[WAGER RACE ERROR]",
-            repr(error)
+            f"[WAGER RACE LEADERBOARD ERROR] {error}"
         )
 
         await interaction.followup.send(
-            "❌ Unable to load the wager race leaderboard.\n"
-            f"Error: {str(error)[:1000]}",
-            ephemeral=True
+            "❌ Something went wrong while loading the Wager Race leaderboard. "
+            "Please check the bot logs."
         )
 
 
 # ============================================================
-# END WAGER RACE LEADERBOARD
+# FETCH STAKE MAIN LEADERBOARD (15TH - 14TH UTC)
 # ============================================================
+
+from datetime import datetime, timezone
+
+async def fetch_stake_main_leaderboard():
+
+    if not STAKE_API_TOKEN:
+        raise RuntimeError(
+            "STAKE_API_TOKEN is missing. "
+            "Check your .env file or Render environment variables."
+        )
+
+    # Current date and time in UTC
+    now = datetime.now(timezone.utc)
+
+    # Determine the current competition cycle
+    if now.day >= 15:
+        start_year = now.year
+        start_month = now.month
+
+        if now.month == 12:
+            end_year = now.year + 1
+            end_month = 1
+        else:
+            end_year = now.year
+            end_month = now.month + 1
+
+    else:
+        if now.month == 1:
+            start_year = now.year - 1
+            start_month = 12
+        else:
+            start_year = now.year
+            start_month = now.month - 1
+
+        end_year = now.year
+        end_month = now.month
+
+    # Competition starts on the 15th at 00:00 UTC
+    start_date = datetime(
+        start_year,
+        start_month,
+        15,
+        0, 0, 0,
+        tzinfo=timezone.utc
+    )
+
+    # Competition ends on the 14th at 23:59:59 UTC
+    end_date = datetime(
+        end_year,
+        end_month,
+        14,
+        23, 59, 59,
+        tzinfo=timezone.utc
+    )
+
+    # Stake customRange uses Unix timestamps in milliseconds
+    start_timestamp = int(start_date.timestamp() * 1000)
+    end_timestamp = int(end_date.timestamp() * 1000)
+
+    headers = {
+        "x-access-token": STAKE_API_TOKEN,
+        "Accept": "text/csv"
+    }
+
+    all_players = []
+    last_updated = None
+
+    timeout = aiohttp.ClientTimeout(total=60)
+
+    async with aiohttp.ClientSession(
+        timeout=timeout
+    ) as session:
+
+        offset = 0
+
+        for page_number in range(STAKE_MAX_PAGES):
+
+            params = {
+                "timePeriod": "customRange",
+                "startDate": start_timestamp,
+                "endDate": end_timestamp,
+                "isStakeExclusive": "false",
+                "limit": STAKE_PAGE_SIZE,
+                "offset": offset
+            }
+
+            async with session.get(
+                STAKE_API_URL,
+                headers=headers,
+                params=params
+            ) as response:
+
+                response_text = await response.text()
+
+                if response.status != 200:
+                    raise RuntimeError(
+                        f"Stake API returned HTTP {response.status}: "
+                        f"{response_text[:500]}"
+                    )
+
+                if not response_text.strip():
+                    break
+
+                reader = csv.DictReader(
+                    io.StringIO(response_text)
+                )
+
+                rows = list(reader)
+
+                if not rows:
+                    break
+
+                for row in rows:
+
+                    normalized = {
+                        str(key).strip().lower(): value
+                        for key, value in row.items()
+                        if key is not None
+                    }
+
+                    username = (
+                        normalized.get("user_name")
+                        or normalized.get("username")
+                        or normalized.get("user")
+                    )
+
+                    wager = (
+                        normalized.get(
+                            "total_wagered_amount (usd)"
+                        )
+                        or normalized.get(
+                            "total_wagered_amount"
+                        )
+                    )
+
+                    updated = normalized.get(
+                        "last_updated_at"
+                    )
+
+                    if updated and not last_updated:
+                        last_updated = updated
+
+                    if not username:
+                        continue
+
+                    wager_amount = parse_stake_amount(wager)
+
+                    all_players.append({
+                        "username": str(username).strip(),
+                        "wager": wager_amount
+                    })
+
+                offset += len(rows)
+
+                if len(rows) < STAKE_PAGE_SIZE:
+                    break
+
+    all_players.sort(
+        key=lambda player: player["wager"],
+        reverse=True
+    )
+
+    print(
+        "[STAKE MAIN LEADERBOARD]",
+        f"Period: {start_date.isoformat()} to {end_date.isoformat()}",
+        f"Players: {len(all_players)}",
+        f"Last updated: {last_updated}"
+    )
+
+    return all_players, last_updated
+
+
+# ------------------------------------------------------------
+# DATABASE
+# ------------------------------------------------------------
+
+async def init_stake_main_leaderboard_db():
+
+    async with aiosqlite.connect(DB_PATH) as db:
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS stake_main_leaderboard (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                message_id INTEGER,
+                last_updated TEXT
+            )
+        """)
+
+        await db.execute("""
+            INSERT OR IGNORE INTO stake_main_leaderboard (
+                id,
+                message_id,
+                last_updated
+            )
+            VALUES (1, NULL, NULL)
+        """)
+
+        await db.commit()
+
+
+async def save_stake_main_leaderboard_state(
+    message_id,
+    last_updated
+):
+
+    async with aiosqlite.connect(DB_PATH) as db:
+
+        await db.execute("""
+            UPDATE stake_main_leaderboard
+            SET message_id = ?,
+                last_updated = ?
+            WHERE id = 1
+        """, (message_id, last_updated))
+
+        await db.commit()
+
+
+async def get_stake_main_leaderboard_state():
+
+    async with aiosqlite.connect(DB_PATH) as db:
+
+        async with db.execute("""
+            SELECT message_id, last_updated
+            FROM stake_main_leaderboard
+            WHERE id = 1
+        """) as cursor:
+
+            return await cursor.fetchone()
+
+
+# ------------------------------------------------------------
+# AUTOMATIC REFRESH CHECK
+# Checks Stake once per hour.
+# ------------------------------------------------------------
+
+@tasks.loop(minutes=60)
+async def stake_main_leaderboard_updater():
+
+    global STAKE_MAIN_LB_VIEW
+
+    try:
+
+        print(
+            "🔄 Checking Stake main leaderboard refresh...",
+            flush=True
+        )
+
+        # Fetch current 15th - 14th leaderboard
+        players, last_updated = (
+            await fetch_stake_main_leaderboard()
+        )
+
+        if not last_updated:
+
+            print(
+                "⚠️ Stake did not provide last_updated_at. "
+                "Skipping this check.",
+                flush=True
+            )
+
+            return
+
+        if not players:
+
+            print(
+                "⚠️ No players returned. Keeping existing leaderboard.",
+                flush=True
+            )
+
+            return
+
+        # Get Discord channel
+        channel = bot.get_channel(
+            STAKE_MAIN_LB_CHANNEL_ID
+        )
+
+        if channel is None:
+
+            channel = await bot.fetch_channel(
+                STAKE_MAIN_LB_CHANNEL_ID
+            )
+
+        # Read saved message and refresh timestamp
+        state = await get_stake_main_leaderboard_state()
+
+        message_id = state[0]
+        previous_updated = state[1]
+
+        message = None
+
+        # Find the existing leaderboard message
+        if message_id:
+
+            try:
+
+                message = await channel.fetch_message(
+                    message_id
+                )
+
+            except discord.NotFound:
+
+                print(
+                    "⚠️ Previous leaderboard message was deleted. "
+                    "Creating a new one.",
+                    flush=True
+                )
+
+                message_id = None
+
+        # ----------------------------------------------------
+        # CREATE MESSAGE IF IT DOES NOT EXIST
+        # ----------------------------------------------------
+
+        if message is None:
+
+            view = StakeLeaderboardView(
+                players,
+                last_updated
+            )
+
+            embed = create_stake_leaderboard_embed(
+                players,
+                0,
+                last_updated
+            )
+
+            message = await channel.send(
+                embed=embed,
+                view=view
+            )
+
+            STAKE_MAIN_LB_VIEW = view
+
+            # Register persistent buttons
+            bot.add_view(
+                view,
+                message_id=message.id
+            )
+
+            await save_stake_main_leaderboard_state(
+                message.id,
+                last_updated
+            )
+
+            print(
+                f"✅ Main leaderboard created. Message ID: {message.id}",
+                flush=True
+            )
+
+            return
+
+        # ----------------------------------------------------
+        # RESTORE PERSISTENT BUTTONS AFTER RESTART
+        # ----------------------------------------------------
+
+        if STAKE_MAIN_LB_VIEW is None:
+
+            STAKE_MAIN_LB_VIEW = StakeLeaderboardView(
+                players,
+                last_updated
+            )
+
+            bot.add_view(
+                STAKE_MAIN_LB_VIEW,
+                message_id=message.id
+            )
+
+            print(
+                "♻️ Main leaderboard buttons restored.",
+                flush=True
+            )
+
+        # ----------------------------------------------------
+        # CHECK WHETHER STAKE HAS REFRESHED
+        # ----------------------------------------------------
+
+        if str(last_updated) != str(previous_updated):
+
+            print(
+                "🆕 New Stake refresh detected!",
+                flush=True
+            )
+
+            # Update the existing view
+            STAKE_MAIN_LB_VIEW.players = players
+            STAKE_MAIN_LB_VIEW.last_updated = last_updated
+
+            # Start the updated leaderboard on page 1
+            STAKE_MAIN_LB_VIEW.page = 0
+
+            STAKE_MAIN_LB_VIEW.update_buttons()
+
+            embed = create_stake_leaderboard_embed(
+                players,
+                0,
+                last_updated
+            )
+
+            # Edit the SAME Discord message
+            await message.edit(
+                embed=embed,
+                view=STAKE_MAIN_LB_VIEW
+            )
+
+            await save_stake_main_leaderboard_state(
+                message.id,
+                last_updated
+            )
+
+            print(
+                "✅ Main leaderboard updated successfully!",
+                flush=True
+            )
+
+        else:
+
+            print(
+                "⏳ No new Stake refresh yet. "
+                "Keeping the existing leaderboard.",
+                flush=True
+            )
+
+    except Exception as error:
+
+        print(
+            "[STAKE MAIN LEADERBOARD AUTO UPDATE ERROR]",
+            repr(error),
+            flush=True
+        )
+
+
+@stake_main_leaderboard_updater.before_loop
+async def before_stake_main_leaderboard_updater():
+
+    await bot.wait_until_ready()
+
+
+# ============================================================
+# WAGER RACE DATABASE
+# ============================================================
+
+async def init_stake_wager_races_db():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS wager_races (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                prizes TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                announced INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.commit()
+
+
+async def get_active_wager_race():
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+
+        async with db.execute("""
+            SELECT *
+            FROM wager_races
+            WHERE status = 'active'
+            ORDER BY id DESC
+            LIMIT 1
+        """) as cursor:
+            row = await cursor.fetchone()
+
+    return dict(row) if row else None
+
+
+def parse_wager_race_date(value):
+    """
+    Accepts MM DD YYYY.
+    Example: 11 28 2026
+    Returns a date object.
+    """
+    try:
+        return datetime.strptime(value.strip(), "%m %d %Y").date()
+    except ValueError:
+        raise ValueError(
+            "Invalid date. Please use MM DD YYYY format. "
+            "Example: 11 28 2026"
+        )
+
+
+def parse_wager_race_prizes(value):
+    """
+    Converts comma-separated prize amounts into a list of Decimal values.
+    Example: 60,20,20
+    """
+    try:
+        prizes = [
+            Decimal(item.strip())
+            for item in value.split(",")
+        ]
+
+        if not prizes:
+            raise ValueError
+
+        if any(not prize.is_finite() or prize <= 0 for prize in prizes):
+            raise ValueError
+
+        return prizes
+
+    except (InvalidOperation, ValueError):
+        raise ValueError(
+            "Invalid prizes. Enter positive amounts separated by commas. "
+            "Example: 60,20,20"
+        )
+
+
+def format_wager_race_date(value):
+    parsed = datetime.strptime(value, "%Y-%m-%d").date()
+    return parsed.strftime("%B %d, %Y")
+
+
+def parse_stake_refresh_datetime(value):
+    """
+    Converts Stake's last_updated_at into an aware UTC datetime.
+    Supports ISO timestamps and Unix timestamps.
+    """
+    if not value:
+        return None
+
+    try:
+        text_value = str(value).strip()
+
+        if text_value.isdigit():
+            timestamp = float(text_value)
+
+            # Milliseconds versus seconds
+            if timestamp > 100000000000:
+                timestamp /= 1000
+
+            return datetime.fromtimestamp(timestamp, tz=timezone.utc)
+
+        parsed = datetime.fromisoformat(
+            text_value.replace("Z", "+00:00")
+        )
+
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+
+        return parsed.astimezone(timezone.utc)
+
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def format_wager_race_prizes(prizes):
+    lines = []
+
+    medals = ["🥇", "🥈", "🥉"]
+
+    for index, prize in enumerate(prizes):
+        medal = medals[index] if index < 3 else f"#{index + 1}"
+
+        lines.append(
+            f"{medal} **${Decimal(str(prize)):,.2f}**"
+        )
+
+    return "\n".join(lines)
+
+# ============================================================
+# FETCH STAKE WAGER RACE LEADERBOARD
+# ============================================================
+
+async def fetch_stake_wager_race_leaderboard(start_date, end_date):
+
+    if not STAKE_API_TOKEN:
+        raise RuntimeError("STAKE_API_TOKEN is missing.")
+
+    start_datetime = datetime.combine(
+        datetime.strptime(start_date, "%Y-%m-%d").date(),
+        datetime.min.time(),
+        tzinfo=timezone.utc
+    )
+
+    end_datetime = datetime.combine(
+        datetime.strptime(end_date, "%Y-%m-%d").date(),
+        datetime.max.time(),
+        tzinfo=timezone.utc
+    ).replace(microsecond=0)
+
+    start_timestamp = int(start_datetime.timestamp() * 1000)
+    end_timestamp = int(end_datetime.timestamp() * 1000)
+
+    headers = {
+        "x-access-token": STAKE_API_TOKEN,
+        "Accept": "text/csv"
+    }
+
+    all_players = []
+    last_updated = None
+
+    timeout = aiohttp.ClientTimeout(total=60)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+
+        offset = 0
+
+        for page_number in range(STAKE_MAX_PAGES):
+
+            params = {
+                "timePeriod": "customRange",
+                "startDate": start_timestamp,
+                "endDate": end_timestamp,
+                "isStakeExclusive": "false",
+                "limit": STAKE_PAGE_SIZE,
+                "offset": offset
+            }
+
+            async with session.get(
+                STAKE_API_URL,
+                headers=headers,
+                params=params
+            ) as response:
+
+                response_text = await response.text()
+
+                if response.status != 200:
+                    raise RuntimeError(
+                        f"Stake API returned HTTP {response.status}: "
+                        f"{response_text[:500]}"
+                    )
+
+                if not response_text.strip():
+                    break
+
+                reader = csv.DictReader(io.StringIO(response_text))
+                rows = list(reader)
+
+                if not rows:
+                    break
+
+                for row in rows:
+
+                    normalized = {
+                        str(key).strip().lower(): value
+                        for key, value in row.items()
+                        if key is not None
+                    }
+
+                    username = (
+                        normalized.get("user_name")
+                        or normalized.get("username")
+                        or normalized.get("user")
+                    )
+
+                    wager = (
+                        normalized.get("total_wagered_amount (usd)")
+                        or normalized.get("total_wagered_amount")
+                    )
+
+                    updated = normalized.get("last_updated_at")
+
+                    if updated and not last_updated:
+                        last_updated = updated
+
+                    if not username:
+                        continue
+
+                    wager_amount = parse_stake_amount(wager)
+
+                    all_players.append({
+                        "username": str(username).strip(),
+                        "wager": wager_amount
+                    })
+
+                offset += len(rows)
+
+                if len(rows) < STAKE_PAGE_SIZE:
+                    break
+
+    all_players.sort(
+        key=lambda player: player["wager"],
+        reverse=True
+    )
+
+    print(
+        "[WAGER RACE]",
+        f"Period: {start_datetime} to {end_datetime}",
+        f"Players: {len(all_players)}",
+        f"Stake refresh: {last_updated}"
+    )
+
+    return all_players, last_updated
+
+# ============================================================
+# START WAGER RACE COMMAND
+# ============================================================
+
+@bot.tree.command(
+    name="wager_races_start",
+    description="Start a new Wager Race"
+)
+@discord.app_commands.describe(
+    start_date="Start date in MM DD YYYY format",
+    end_date="End date in MM DD YYYY format",
+    prizes="Comma-separated prizes. Example: 60,20,20"
+)
+async def wager_races_start(
+    interaction: discord.Interaction,
+    start_date: str,
+    end_date: str,
+    prizes: str
+):
+
+    if interaction.user.id != STAKE_RACE_ADMIN_ID:
+        await interaction.response.send_message(
+            "⛔ You are not allowed to start Wager Races.",
+            ephemeral=True
+        )
+        return
+
+    active_race = await get_active_wager_race()
+
+    if active_race:
+        await interaction.response.send_message(
+            "🏁 There is already an active Wager Race!\n\n"
+            "You can edit the current race using `/wager_races_edit`. "
+            "Another race cannot be started until this one is completed.",
+            ephemeral=True
+        )
+        return
+
+    try:
+        parsed_start = parse_wager_race_date(start_date)
+        parsed_end = parse_wager_race_date(end_date)
+        parsed_prizes = parse_wager_race_prizes(prizes)
+
+        if parsed_end < parsed_start:
+            raise ValueError(
+                "The end date cannot be earlier than the start date."
+            )
+
+    except ValueError as error:
+        await interaction.response.send_message(
+            f"❌ {error}",
+            ephemeral=True
+        )
+        return
+
+    start_value = parsed_start.strftime("%Y-%m-%d")
+    end_value = parsed_end.strftime("%Y-%m-%d")
+
+    prizes_value = json.dumps(
+        [str(prize) for prize in parsed_prizes]
+    )
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            INSERT INTO wager_races (
+                start_date,
+                end_date,
+                prizes,
+                status,
+                announced
+            )
+            VALUES (?, ?, ?, 'active', 0)
+        """, (
+            start_value,
+            end_value,
+            prizes_value
+        ))
+
+        await db.commit()
+
+    total_prize_pool = sum(parsed_prizes)
+
+    embed = discord.Embed(
+        title="🏁 Wager Race Started!",
+        description=(
+            f"**Start:** {parsed_start.strftime('%B %d, %Y')} UTC\n"
+            f"**End:** {parsed_end.strftime('%B %d, %Y')} UTC\n\n"
+            f"**Total Prize Pool:** ${total_prize_pool:,.2f}\n\n"
+            f"{format_wager_race_prizes(parsed_prizes)}"
+        ),
+        color=discord.Color.gold()
+    )
+
+    await interaction.response.send_message(embed=embed)
+
+    print(
+        "[WAGER RACE]",
+        f"Started: {start_value} to {end_value}",
+        f"Prizes: {prizes_value}"
+    )
+
+
+# ============================================================
+# EDIT WAGER RACE COMMAND
+# ============================================================
+
+@bot.tree.command(
+    name="wager_races_edit",
+    description="Edit the current Wager Race"
+)
+@discord.app_commands.describe(
+    start_date="New start date in MM DD YYYY format",
+    end_date="New end date in MM DD YYYY format",
+    prizes="New comma-separated prizes. Example: 60,20,20"
+)
+async def wager_races_edit(
+    interaction: discord.Interaction,
+    start_date: str = None,
+    end_date: str = None,
+    prizes: str = None
+):
+
+    if interaction.user.id != STAKE_RACE_ADMIN_ID:
+        await interaction.response.send_message(
+            "⛔ You are not allowed to edit Wager Races.",
+            ephemeral=True
+        )
+        return
+
+    race = await get_active_wager_race()
+
+    if not race:
+        await interaction.response.send_message(
+            "🏁 There is no active Wager Race to edit.",
+            ephemeral=True
+        )
+        return
+
+    if not any([start_date, end_date, prizes]):
+        await interaction.response.send_message(
+            "Please provide at least one field to edit.",
+            ephemeral=True
+        )
+        return
+
+    try:
+        new_start = (
+            parse_wager_race_date(start_date).strftime("%Y-%m-%d")
+            if start_date else race["start_date"]
+        )
+
+        new_end = (
+            parse_wager_race_date(end_date).strftime("%Y-%m-%d")
+            if end_date else race["end_date"]
+        )
+
+        if new_end < new_start:
+            raise ValueError(
+                "The end date cannot be earlier than the start date."
+            )
+
+        new_prizes = (
+            [str(prize) for prize in parse_wager_race_prizes(prizes)]
+            if prizes else json.loads(race["prizes"])
+        )
+
+    except ValueError as error:
+        await interaction.response.send_message(
+            f"❌ {error}",
+            ephemeral=True
+        )
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            UPDATE wager_races
+            SET start_date = ?,
+                end_date = ?,
+                prizes = ?
+            WHERE id = ?
+              AND status = 'active'
+        """, (
+            new_start,
+            new_end,
+            json.dumps(new_prizes),
+            race["id"]
+        ))
+
+        await db.commit()
+
+    prize_values = [Decimal(value) for value in new_prizes]
+    total_prize_pool = sum(prize_values)
+
+    embed = discord.Embed(
+        title="✏️ Wager Race Updated!",
+        description=(
+            f"**Start:** {format_wager_race_date(new_start)} UTC\n"
+            f"**End:** {format_wager_race_date(new_end)} UTC\n\n"
+            f"**Total Prize Pool:** ${total_prize_pool:,.2f}\n\n"
+            f"{format_wager_race_prizes(prize_values)}"
+        ),
+        color=discord.Color.blue()
+    )
+
+    await interaction.response.send_message(embed=embed)
+
+
+# ============================================================
+# AUTOMATIC WAGER RACE WINNER ANNOUNCEMENT
+# ============================================================
+
+@tasks.loop(minutes=10)
+async def wager_race_winner_checker():
+
+    race = await get_active_wager_race()
+
+    if not race:
+        return
+
+    end_datetime = datetime.combine(
+        datetime.strptime(race["end_date"], "%Y-%m-%d").date(),
+        datetime.max.time(),
+        tzinfo=timezone.utc
+    ).replace(microsecond=0)
+
+    now = datetime.now(timezone.utc)
+
+    if now < end_datetime:
+        return
+
+    try:
+        players, last_updated = (
+            await fetch_stake_wager_race_leaderboard(
+                race["start_date"],
+                race["end_date"]
+            )
+        )
+
+        refresh_datetime = parse_stake_refresh_datetime(last_updated)
+
+        if not refresh_datetime or refresh_datetime <= end_datetime:
+            print(
+                "[WAGER RACE] Waiting for a Stake refresh after race end.",
+                last_updated
+            )
+            return
+
+        guild_obj = bot.get_guild(GUILD_ID)
+
+        if guild_obj is None:
+            print("[WAGER RACE] Guild not found.")
+            return
+
+        announcement_channel = bot.get_channel(
+            STAKE_RACE_ANNOUNCEMENT_CHANNEL_ID
+        )
+
+        if announcement_channel is None:
+            announcement_channel = await bot.fetch_channel(
+                STAKE_RACE_ANNOUNCEMENT_CHANNEL_ID
+            )
+
+        # Build a mapping of Stake usernames to wagers.
+        username_to_wager = {
+            player["username"].strip().casefold(): player["wager"]
+            for player in players
+        }
+
+        # Get registered Discord-to-Stake usernames.
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("""
+                SELECT discord_user_id, stake_username
+                FROM stake_referrals
+            """) as cursor:
+                referral_rows = await cursor.fetchall()
+
+        referral_map = {
+            int(user_id): stake_username.strip()
+            for user_id, stake_username in referral_rows
+        }
+
+        role = guild_obj.get_role(STAKE_RACE_ROLE_ID)
+
+        if role is None:
+            print("[WAGER RACE] Stake role not found.")
+            return
+
+        ranked_players = []
+
+        async for member in guild_obj.fetch_members(limit=None):
+
+            if role not in member.roles:
+                continue
+
+            stake_username = referral_map.get(member.id)
+
+            if not stake_username:
+                continue
+
+            wager = username_to_wager.get(
+                stake_username.casefold()
+            )
+
+            if wager is None:
+                continue
+
+            ranked_players.append({
+                "member": member,
+                "username": stake_username,
+                "wager": wager
+            })
+
+        ranked_players.sort(
+            key=lambda player: player["wager"],
+            reverse=True
+        )
+
+        prizes = [
+            Decimal(value)
+            for value in json.loads(race["prizes"])
+        ]
+
+        winner_count = min(len(prizes), len(ranked_players))
+
+        embed = discord.Embed(
+            title="🏆 WAGER RACE RESULTS",
+            description=(
+                f"**Race Period:** "
+                f"{format_wager_race_date(race['start_date'])} – "
+                f"{format_wager_race_date(race['end_date'])}\n\n"
+            ),
+            color=discord.Color.gold()
+        )
+
+        if winner_count == 0:
+            embed.description += (
+                "There were no eligible registered participants "
+                "for this Wager Race."
+            )
+        else:
+            medals = ["🥇", "🥈", "🥉"]
+
+            for index in range(winner_count):
+                player = ranked_players[index]
+                medal = (
+                    medals[index]
+                    if index < 3
+                    else f"**#{index + 1}**"
+                )
+
+                embed.add_field(
+                    name=f"{medal} {player['member'].display_name}",
+                    value=(
+                        f"Discord: {player['member'].mention}\n"
+                        f"Stake: `{player['username']}`\n"
+                        f"Wager: **${player['wager']:,.2f}**\n"
+                        f"Prize: **${prizes[index]:,.2f}**"
+                    ),
+                    inline=False
+                )
+
+        embed.set_footer(
+            text=f"Stake data refreshed: {refresh_datetime.strftime('%Y-%m-%d %H:%M UTC')}"
+        )
+
+        await announcement_channel.send(
+            content="🎉 **The Wager Race has ended! Congratulations to our winners!**",
+            embed=embed
+        )
+
+        # Mark the race completed only after the announcement succeeds.
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("""
+                UPDATE wager_races
+                SET status = 'completed',
+                    announced = 1
+                WHERE id = ?
+                  AND status = 'active'
+            """, (race["id"],))
+
+            await db.commit()
+
+        print("[WAGER RACE] Winners announced successfully.")
+
+    except Exception as error:
+        print(f"[WAGER RACE] Winner checker error: {error}")
+
+
+@wager_race_winner_checker.before_loop
+async def before_wager_race_winner_checker():
+    await bot.wait_until_ready()
+
+
 
 # Run the bot
 if __name__ == "__main__":
