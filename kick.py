@@ -7564,7 +7564,7 @@ async def wager_race_winner_checker():
                 )
 
         embed.set_footer(
-            text=f"Stake data refreshed: {refresh_datetime.strftime('%Y-%m-%d %H:%M UTC')}"
+            text=f"Last Updated: {format_stake_timestamp(last_updated)}"
         )
 
         await announcement_channel.send(
