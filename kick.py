@@ -33,6 +33,10 @@ import xml.etree.ElementTree as ET
 import sqlite3
 import csv
 from decimal import Decimal, InvalidOperation
+from aiohttp import web
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.exceptions import InvalidSignature
 
 # Load .env file locally
 load_dotenv()
@@ -4439,6 +4443,46 @@ STREAMER_USER_ID = 1158851118810529862
 LIVE_ROLE_ID = 1419593554988236872
 KICK_USERNAME = "aaron_jay"
 
+# ==========================================
+# KICK SUBSCRIPTION MANAGER
+# ==========================================
+
+KICK_CLIENT_ID = os.getenv("KICK_CLIENT_ID")
+KICK_CLIENT_SECRET = os.getenv("KICK_CLIENT_SECRET")
+
+KICK_OFFICIAL_API = "https://api.kick.com/public/v1"
+KICK_TOKEN_URL = "https://id.kick.com/oauth/token"
+
+# Discord channels and role
+KICK_SUB_ROLE_ID = int(os.getenv("KICK_SUB_ROLE_ID", "0"))
+KICK_SUB_CHANNEL_ID = int(os.getenv("KICK_SUB_CHANNEL_ID", "0"))
+KICK_SUB_LOG_CHANNEL_ID = int(os.getenv("KICK_SUB_LOG_CHANNEL_ID", "0"))
+
+# Persistent database
+KICK_SUB_DB_PATH = os.getenv("KICK_SUB_DB_PATH")
+
+KICK_SUB_WORKER_URL = os.getenv("KICK_SUB_WORKER_URL")
+SUB_WORKER_TOKEN = os.getenv("SUB_WORKER_TOKEN")
+
+# Check subscription expiration every 60 seconds
+KICK_SUB_CHECK_INTERVAL = 60
+
+# Official KICK subscription events
+KICK_SUB_EVENTS = (
+    "channel.subscription.new",
+    "channel.subscription.renewal",
+    "channel.subscription.gifts",
+)
+
+# Subscription manager controls
+KICK_SUB_ENABLED = os.getenv(
+    "KICK_SUB_ENABLED", "false"
+).lower() == "true"
+
+KICK_SUB_ROLE_ENABLED = os.getenv(
+    "KICK_SUB_ROLE_ENABLED", "false"
+).lower() == "true"
+
 KICK_API_URL = f"https://kick.com/api/v1/channels/{KICK_USERNAME}"
 PROXY_URL = f"https://aaronjay.dtrix381.workers.dev?u={KICK_API_URL}"
 
@@ -4560,8 +4604,1838 @@ async def check_stream():
         was_live = is_live
 
     except Exception as e:
+
         print(f"❌ Kick error: {e}", flush=True)
 
+
+# ==========================================
+
+# KICK SUBSCRIPTION DATABASE
+
+# ==========================================
+
+
+async def init_kick_subscription_db():
+    db_path = KICK_SUB_DB_PATH or DB_PATH
+
+    async with aiosqlite.connect(db_path, timeout=30) as db:
+        await db.execute("""
+
+            CREATE TABLE IF NOT EXISTS kick_subscribers (
+
+                kick_user_id TEXT PRIMARY KEY,
+
+                kick_username TEXT NOT NULL,
+
+                subscription_type TEXT NOT NULL DEFAULT 'unknown',
+
+                subscription_status TEXT NOT NULL DEFAULT 'unverified',
+
+                subscribed_at INTEGER,
+
+                renewed_at INTEGER,
+
+                expires_at INTEGER,
+
+                discord_user_id INTEGER,
+
+                last_updated INTEGER NOT NULL
+
+            )
+
+        """)
+
+        await db.execute("""
+
+            CREATE TABLE IF NOT EXISTS kick_subscription_events (
+
+                event_id TEXT PRIMARY KEY,
+
+                event_type TEXT NOT NULL,
+
+                kick_user_id TEXT,
+
+                kick_username TEXT,
+
+                event_timestamp TEXT NOT NULL,
+
+                payload TEXT NOT NULL,
+
+                processing_status TEXT NOT NULL DEFAULT 'pending',
+
+                received_at INTEGER NOT NULL
+
+            )
+
+        """)
+
+        await db.execute("""
+
+            CREATE TABLE IF NOT EXISTS kick_subscription_settings (
+
+                setting_key TEXT PRIMARY KEY,
+
+                setting_value TEXT
+
+            )
+
+        """)
+
+        await db.execute("""
+
+            CREATE INDEX IF NOT EXISTS idx_kick_sub_expiration
+
+            ON kick_subscribers (
+
+                subscription_status,
+
+                expires_at
+
+            )
+
+        """)
+
+        await db.execute("""
+
+            CREATE INDEX IF NOT EXISTS idx_kick_sub_username
+
+            ON kick_subscribers (
+
+                kick_username COLLATE NOCASE
+
+            )
+
+        """)
+
+        await db.commit()
+
+        print(
+            "✅ Kick subscription API authenticated",
+            flush=True
+        )
+
+        return kick_sub_access_token
+
+# ==========================================
+# KICK OFFICIAL API REQUESTS
+# ==========================================
+
+async def kick_sub_api_request(
+        method,
+        endpoint,
+        params=None,
+        payload=None
+):
+    global kick_sub_access_token
+
+    url = f"{KICK_OFFICIAL_API}{endpoint}"
+
+    for attempt in range(2):
+
+        token = await get_kick_sub_access_token()
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json"
+        }
+
+        async with aiohttp.ClientSession() as session:
+            async with session.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=30)
+            ) as response:
+
+                if response.status == 401 and attempt == 0:
+                    kick_sub_access_token = None
+                    continue
+
+                if not 200 <= response.status < 300:
+                    raise RuntimeError(
+                        f"KICK API {method} {endpoint}: "
+                        f"HTTP {response.status}"
+                    )
+
+                if response.status == 204:
+                    return {}
+
+                body = await response.text()
+
+                return json.loads(body) if body else {}
+
+    raise RuntimeError("KICK API authentication failed")
+
+# ==========================================
+# DETECT AARON JAY'S BROADCASTER ID
+# ==========================================
+
+async def get_kick_sub_broadcaster_id():
+    global kick_sub_broadcaster_id
+
+    if kick_sub_broadcaster_id is not None:
+        return kick_sub_broadcaster_id
+
+    result = await kick_sub_api_request(
+        "GET",
+        "/channels",
+        params={"slug": KICK_USERNAME}
+    )
+
+    channels = result.get("data", [])
+
+    for channel in channels:
+
+        slug = str(channel.get("slug", ""))
+
+        if slug.casefold() != KICK_USERNAME.casefold():
+            continue
+
+        broadcaster_id = channel.get("broadcaster_user_id")
+
+        if broadcaster_id is None:
+            continue
+
+        kick_sub_broadcaster_id = int(broadcaster_id)
+
+        print(
+            f"✅ Kick broadcaster detected: "
+            f"{KICK_USERNAME} "
+            f"(ID: {kick_sub_broadcaster_id})",
+            flush=True
+        )
+
+        return kick_sub_broadcaster_id
+
+    raise RuntimeError(
+        f"Kick broadcaster not found: {KICK_USERNAME}"
+    )
+
+# ==========================================
+# KICK WEBHOOK EVENT REGISTRATION
+# ==========================================
+
+async def register_kick_subscription_events():
+    broadcaster_id = await get_kick_sub_broadcaster_id()
+
+    # Retrieve existing event registrations
+    result = await kick_sub_api_request(
+        "GET",
+        "/events/subscriptions",
+        params={
+            "broadcaster_user_id": broadcaster_id
+        }
+    )
+
+    existing_events = set()
+
+    for event in result.get("data", []):
+        if str(event.get("broadcaster_user_id")) != str(broadcaster_id):
+            continue
+
+        if event.get("method") != "webhook":
+            continue
+
+        event_name = event.get("event")
+        event_version = str(event.get("version", 1))
+
+        if event_name and event_version == "1":
+            existing_events.add(event_name)
+
+    # Register only missing events
+    missing_events = [
+        event_name
+        for event_name in KICK_SUB_EVENTS
+        if event_name not in existing_events
+    ]
+
+    if not missing_events:
+        print(
+            "✅ All Kick subscription events already registered",
+            flush=True
+        )
+        return
+
+    payload = {
+        "broadcaster_user_id": broadcaster_id,
+        "events": [
+            {
+                "name": event_name,
+                "version": 1
+            }
+            for event_name in missing_events
+        ],
+        "method": "webhook"
+    }
+
+    await kick_sub_api_request(
+        "POST",
+        "/events/subscriptions",
+        payload=payload
+    )
+
+    # Verify registrations after the request
+    result = await kick_sub_api_request(
+        "GET",
+        "/events/subscriptions",
+        params={
+            "broadcaster_user_id": broadcaster_id
+        }
+    )
+
+    confirmed_events = {
+        event.get("event")
+        for event in result.get("data", [])
+        if str(event.get("broadcaster_user_id")) == str(broadcaster_id)
+        and event.get("method") == "webhook"
+        and str(event.get("version", 1)) == "1"
+    }
+
+    for event_name in KICK_SUB_EVENTS:
+        if event_name in confirmed_events:
+            print(
+                f"✅ Kick event registered: {event_name}",
+                flush=True
+            )
+        else:
+            print(
+                f"⚠️ Kick event not confirmed: {event_name}",
+                flush=True
+            )
+
+    if not set(KICK_SUB_EVENTS).issubset(confirmed_events):
+        raise RuntimeError(
+            "Some Kick subscription events were not registered"
+        )
+
+    print(
+        "✅ Kick subscription webhook registration complete",
+        flush=True
+    )
+
+# ==========================================
+# CLOUDFLARE SUBSCRIPTION EVENT REQUESTS
+# ==========================================
+
+async def kick_sub_worker_request(
+    method,
+    endpoint,
+    payload=None
+):
+    if not KICK_SUB_WORKER_URL:
+        raise RuntimeError(
+            "Missing KICK_SUB_WORKER_URL"
+        )
+
+    if not SUB_WORKER_TOKEN:
+        raise RuntimeError(
+            "Missing SUB_WORKER_TOKEN"
+        )
+
+    url = (
+        KICK_SUB_WORKER_URL.rstrip("/")
+        + endpoint
+    )
+
+    headers = {
+        "Authorization": f"Bearer {SUB_WORKER_TOKEN}",
+        "Accept": "application/json"
+    }
+
+    async with aiohttp.ClientSession() as session:
+        async with session.request(
+            method,
+            url,
+            headers=headers,
+            json=payload,
+            timeout=aiohttp.ClientTimeout(total=30)
+        ) as response:
+
+            if not 200 <= response.status < 300:
+                raise RuntimeError(
+                    f"Cloudflare subscription worker "
+                    f"HTTP {response.status}"
+                )
+
+            return await response.json()
+
+
+# ==========================================
+# RETRIEVE AND STORE SUBSCRIPTION EVENTS
+# ==========================================
+
+async def retrieve_kick_subscription_events():
+
+    result = await kick_sub_worker_request(
+        "GET",
+        "/events"
+    )
+
+    events = result.get("events", [])
+
+    if not isinstance(events, list):
+        raise RuntimeError(
+            "Invalid Cloudflare event response"
+        )
+
+    if not events:
+        return 0
+
+    db_path = KICK_SUB_DB_PATH or DB_PATH
+
+    acknowledged_ids = []
+    new_events = 0
+
+    async with aiosqlite.connect(
+        db_path,
+        timeout=30
+    ) as db:
+
+        for event in events:
+
+            event_id = event.get("event_id")
+            event_type = event.get("event_type")
+            event_timestamp = event.get("event_timestamp")
+            payload = event.get("payload")
+
+            if (
+                not event_id
+                or not event_type
+                or not event_timestamp
+                or not isinstance(payload, str)
+            ):
+                print(
+                    "⚠️ Invalid Kick event skipped",
+                    flush=True
+                )
+                continue
+
+            try:
+                event_data = json.loads(payload)
+
+                if not isinstance(event_data, dict):
+                    raise ValueError(
+                        "Expected JSON object"
+                    )
+
+            except (ValueError, TypeError):
+                print(
+                    f"⚠️ Invalid Kick event payload: "
+                    f"{event_id}",
+                    flush=True
+                )
+                continue
+
+            async with db.execute("""
+                INSERT INTO kick_subscription_events (
+                    event_id,
+                    event_type,
+                    event_timestamp,
+                    payload,
+                    processing_status,
+                    received_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(event_id) DO NOTHING
+            """, (
+                event_id,
+                event_type,
+                event_timestamp,
+                payload,
+                "pending",
+                int(time.time())
+            )) as cursor:
+
+                if cursor.rowcount > 0:
+                    new_events += 1
+
+            acknowledged_ids.append(event_id)
+
+        # Save permanently before acknowledging
+        await db.commit()
+
+    if acknowledged_ids:
+
+        ack_result = await kick_sub_worker_request(
+            "POST",
+            "/events/ack",
+            payload={
+                "event_ids": acknowledged_ids
+            }
+        )
+
+        if ack_result.get("status") != "acknowledged":
+            raise RuntimeError(
+                "Cloudflare event acknowledgment failed"
+            )
+
+    if new_events > 0:
+        print(
+            f"📥 Saved {new_events} new Kick "
+            f"subscription event(s)",
+            flush=True
+        )
+
+    return new_events
+
+# ==========================================
+# KICK SUBSCRIPTION DATE CONVERSION
+# ==========================================
+
+def kick_sub_parse_timestamp(value):
+    if value is None:
+        return None
+
+    try:
+        if isinstance(value, (int, float)):
+            return int(value)
+
+        parsed = datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")
+        )
+
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+
+        return int(parsed.timestamp())
+
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+# ==========================================
+# KICK SUBSCRIPTION EVENT PROCESSING
+# ==========================================
+
+async def process_kick_subscription_events():
+
+    broadcaster_id = await get_kick_sub_broadcaster_id()
+    db_path = KICK_SUB_DB_PATH or DB_PATH
+
+    processed_count = 0
+
+    async with aiosqlite.connect(
+        db_path,
+        timeout=30
+    ) as db:
+
+        db.row_factory = aiosqlite.Row
+
+        async with db.execute("""
+            SELECT *
+            FROM kick_subscription_events
+            WHERE processing_status = 'pending'
+            ORDER BY event_timestamp ASC, event_id ASC
+            LIMIT 100
+        """) as cursor:
+            events = await cursor.fetchall()
+
+        for event in events:
+
+            event_id = event["event_id"]
+            event_type = event["event_type"]
+
+            data = json.loads(event["payload"])
+
+            broadcaster = data.get("broadcaster") or {}
+
+            # Only accept Aaron Jay's channel events
+            if str(broadcaster.get("user_id")) != str(broadcaster_id):
+
+                await db.execute("""
+                    UPDATE kick_subscription_events
+                    SET processing_status = 'ignored'
+                    WHERE event_id = ?
+                """, (event_id,))
+
+                continue
+
+            # Gift events do not grant paid eligibility
+            if event_type == "channel.subscription.gifts":
+
+                gifter = data.get("gifter") or {}
+
+                await db.execute("""
+                    UPDATE kick_subscription_events
+                    SET kick_user_id = ?,
+                        kick_username = ?,
+                        processing_status = 'gift_excluded'
+                    WHERE event_id = ?
+                """, (
+                    str(gifter.get("user_id") or ""),
+                    gifter.get("username"),
+                    event_id
+                ))
+
+                processed_count += 1
+                continue
+
+            # Only process new subscriptions and renewals
+            if event_type not in (
+                "channel.subscription.new",
+                "channel.subscription.renewal"
+            ):
+
+                await db.execute("""
+                    UPDATE kick_subscription_events
+                    SET processing_status = 'ignored'
+                    WHERE event_id = ?
+                """, (event_id,))
+
+                continue
+
+            subscriber = data.get("subscriber") or {}
+
+            kick_user_id = subscriber.get("user_id")
+            kick_username = subscriber.get("username")
+
+            if not kick_user_id or not kick_username:
+
+                await db.execute("""
+                    UPDATE kick_subscription_events
+                    SET processing_status = 'invalid'
+                    WHERE event_id = ?
+                """, (event_id,))
+
+                continue
+
+            kick_user_id = str(kick_user_id)
+
+            event_time = kick_sub_parse_timestamp(
+                event["event_timestamp"]
+            )
+
+            expires_at = kick_sub_parse_timestamp(
+                data.get("expires_at")
+            )
+
+            if event_time is None:
+
+                await db.execute("""
+                    UPDATE kick_subscription_events
+                    SET processing_status = 'invalid'
+                    WHERE event_id = ?
+                """, (event_id,))
+
+                continue
+
+            # Preserve verified paid records.
+            # Unverified events cannot extend paid eligibility.
+            await db.execute("""
+                INSERT INTO kick_subscribers (
+                    kick_user_id,
+                    kick_username,
+                    subscription_type,
+                    subscription_status,
+                    subscribed_at,
+                    renewed_at,
+                    expires_at,
+                    last_updated
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+
+                ON CONFLICT(kick_user_id) DO UPDATE SET
+
+                    kick_username = excluded.kick_username,
+
+                    renewed_at = CASE
+                        WHEN excluded.last_updated >=
+                             kick_subscribers.last_updated
+                        THEN COALESCE(
+                            excluded.renewed_at,
+                            kick_subscribers.renewed_at
+                        )
+                        ELSE kick_subscribers.renewed_at
+                    END,
+
+                    expires_at = CASE
+                        WHEN kick_subscribers.subscription_type
+                             = 'unknown'
+                         AND excluded.last_updated >=
+                             kick_subscribers.last_updated
+                        THEN COALESCE(
+                            excluded.expires_at,
+                            kick_subscribers.expires_at
+                        )
+                        ELSE kick_subscribers.expires_at
+                    END,
+
+                    last_updated = MAX(
+                        kick_subscribers.last_updated,
+                        excluded.last_updated
+                    )
+
+                WHERE excluded.last_updated >=
+                      kick_subscribers.last_updated
+
+            """, (
+                kick_user_id,
+                kick_username,
+                "unknown",
+                "unverified",
+                event_time if event_type ==
+                    "channel.subscription.new" else None,
+                event_time if event_type ==
+                    "channel.subscription.renewal" else None,
+                expires_at,
+                event_time
+            ))
+
+            await db.execute("""
+                UPDATE kick_subscription_events
+                SET kick_user_id = ?,
+                    kick_username = ?,
+                    processing_status = 'unverified'
+                WHERE event_id = ?
+            """, (
+                kick_user_id,
+                kick_username,
+                event_id
+            ))
+
+            processed_count += 1
+
+        await db.commit()
+
+    if processed_count > 0:
+
+        print(
+            f"✅ Processed {processed_count} Kick "
+            f"subscription event(s)",
+            flush=True
+        )
+
+    return processed_count
+
+# ==========================================
+# KICK SUBSCRIPTION LOG TYPES
+# ==========================================
+
+KICK_SUB_LOG_TYPES = {
+    "new": ("New Paid Subscription", 0x2ECC71),
+    "renewal": ("Subscription Renewed", 0x3498DB),
+    "expired": ("Subscription Expired", 0xE74C3C),
+    "resub": ("Subscription Reactivated", 0x2ECC71),
+    "unmatched": ("Discord Member Not Found", 0xF39C12),
+    "gift": ("Gifted Subscription Excluded", 0x95A5A6),
+    "conflict": ("Duplicate Nickname Detected", 0xE67E22),
+    "role_added": ("Subscribers Role Assigned", 0x2ECC71),
+    "role_removed": ("Subscribers Role Removed", 0xE74C3C),
+    "startup": ("Subscription Manager Started", 0x3498DB),
+    "unverified": ("Subscription Requires Verification", 0xF1C40F),
+    "error": ("Subscription Manager Error", 0xE74C3C)
+}
+
+
+# ==========================================
+# DISCORD SUBSCRIPTION TIMESTAMPS
+# ==========================================
+
+def kick_sub_discord_timestamp(timestamp):
+
+    if timestamp is None:
+        return "Unknown"
+
+    return (
+        f"<t:{int(timestamp)}:F>\n"
+        f"<t:{int(timestamp)}:R>"
+    )
+
+
+# ==========================================
+# SEND SUBSCRIPTION LOG EMBED
+# ==========================================
+
+async def send_kick_subscription_log(
+    log_type,
+    kick_username=None,
+    discord_user_id=None,
+    subscribed_at=None,
+    renewed_at=None,
+    expires_at=None,
+    description=None
+):
+
+    if not KICK_SUB_LOG_CHANNEL_ID:
+        print(
+            "⚠️ Missing subscription log channel ID",
+            flush=True
+        )
+        return False
+
+    title, color = KICK_SUB_LOG_TYPES.get(
+        log_type,
+        ("Subscription Manager", 0x95A5A6)
+    )
+
+    try:
+
+        channel = bot.get_channel(
+            KICK_SUB_LOG_CHANNEL_ID
+        )
+
+        if channel is None:
+            channel = await bot.fetch_channel(
+                KICK_SUB_LOG_CHANNEL_ID
+            )
+
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=color,
+            timestamp=datetime.now(timezone.utc)
+        )
+
+        if kick_username:
+            embed.add_field(
+                name="KICK Username",
+                value=str(kick_username),
+                inline=True
+            )
+
+        if discord_user_id:
+            embed.add_field(
+                name="Discord Member",
+                value=f"<@{discord_user_id}>",
+                inline=True
+            )
+
+        if subscribed_at is not None:
+            embed.add_field(
+                name="Subscribed On",
+                value=kick_sub_discord_timestamp(
+                    subscribed_at
+                ),
+                inline=False
+            )
+
+        if renewed_at is not None:
+            embed.add_field(
+                name="Last Renewal",
+                value=kick_sub_discord_timestamp(
+                    renewed_at
+                ),
+                inline=False
+            )
+
+        if expires_at is not None:
+            embed.add_field(
+                name="Subscription Expiration",
+                value=kick_sub_discord_timestamp(
+                    expires_at
+                ),
+                inline=False
+            )
+
+        embed.set_footer(
+            text="Aaron Jay | Subscription Manager"
+        )
+
+        await channel.send(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+
+        return True
+
+    except Exception as e:
+
+        print(
+            f"❌ Subscription log error: {e}",
+            flush=True
+        )
+
+        return False
+
+# ==========================================
+# GET SUBSCRIPTION DISCORD SERVER AND ROLE
+# ==========================================
+
+async def get_kick_subscription_guild_role():
+
+    channel = bot.get_channel(
+        KICK_SUB_CHANNEL_ID
+    )
+
+    if channel is None:
+        channel = await bot.fetch_channel(
+            KICK_SUB_CHANNEL_ID
+        )
+
+    guild = getattr(channel, "guild", None)
+
+    if guild is None:
+        raise RuntimeError(
+            "Subscription Discord server not found"
+        )
+
+    role = guild.get_role(
+        KICK_SUB_ROLE_ID
+    )
+
+    if role is None:
+        raise RuntimeError(
+            "Subscribers role not found"
+        )
+
+    return guild, role
+
+
+# ==========================================
+# MATCH KICK USERNAME TO DISCORD NICKNAME
+# ==========================================
+
+def find_kick_subscription_members(
+    members,
+    kick_username
+):
+
+    username = str(kick_username).strip().casefold()
+
+    if not username:
+        return []
+
+    return [
+        member
+        for member in members
+        if not member.bot
+        and member.nick
+        and member.nick.strip().casefold() == username
+    ]
+
+
+# ==========================================
+# PREVENT REPEATED MATCHING NOTIFICATIONS
+# ==========================================
+
+async def update_kick_sub_match_state(
+    kick_user_id,
+    state
+):
+
+    db_path = KICK_SUB_DB_PATH or DB_PATH
+
+    setting_key = (
+        f"match_state:{kick_user_id}"
+    )
+
+    async with aiosqlite.connect(
+        db_path,
+        timeout=30
+    ) as db:
+
+        async with db.execute("""
+            SELECT setting_value
+            FROM kick_subscription_settings
+            WHERE setting_key = ?
+        """, (setting_key,)) as cursor:
+
+            previous = await cursor.fetchone()
+
+        if previous and previous[0] == state:
+            return False
+
+        await db.execute("""
+            INSERT INTO kick_subscription_settings (
+                setting_key,
+                setting_value
+            )
+            VALUES (?, ?)
+
+            ON CONFLICT(setting_key)
+            DO UPDATE SET
+                setting_value = excluded.setting_value
+        """, (
+            setting_key,
+            state
+        ))
+
+        await db.commit()
+
+    return True
+
+
+# ==========================================
+# SYNCHRONIZE DISCORD SUBSCRIBERS ROLE
+# ==========================================
+
+async def sync_kick_subscription_roles():
+
+    if not KICK_SUB_ROLE_ENABLED:
+        return
+
+    guild, role = (
+        await get_kick_subscription_guild_role()
+    )
+
+    bot_member = guild.me
+
+    if bot_member is None:
+        raise RuntimeError(
+            "Discord bot member not found"
+        )
+
+    if not bot_member.guild_permissions.manage_roles:
+        raise RuntimeError(
+            "Bot requires Manage Roles permission"
+        )
+
+    if role.managed or role >= bot_member.top_role:
+        raise RuntimeError(
+            "Subscribers role must be below "
+            "the bot's highest role"
+        )
+
+    # Retrieve the complete server member list.
+    members = [
+        member
+        async for member in guild.fetch_members(
+            limit=None
+        )
+    ]
+
+    members_by_id = {
+        member.id: member
+        for member in members
+    }
+
+    db_path = KICK_SUB_DB_PATH or DB_PATH
+    now = int(time.time())
+
+    async with aiosqlite.connect(
+        db_path,
+        timeout=30
+    ) as db:
+
+        db.row_factory = aiosqlite.Row
+
+        async with db.execute("""
+            SELECT *
+            FROM kick_subscribers
+        """) as cursor:
+
+            subscribers = await cursor.fetchall()
+
+        async with db.execute("""
+            SELECT setting_key, setting_value
+            FROM kick_subscription_settings
+            WHERE setting_key LIKE 'managed_role:%'
+        """) as cursor:
+
+            managed_rows = await cursor.fetchall()
+
+    managed_ids = {
+        int(row["setting_value"])
+        for row in managed_rows
+        if str(row["setting_value"]).isdigit()
+    }
+
+    eligible_members = {}
+
+    for subscriber in subscribers:
+
+        if subscriber["subscription_type"] != "paid":
+            continue
+
+        if subscriber["subscription_status"] != "active":
+            continue
+
+        expires_at = subscriber["expires_at"]
+
+        if expires_at is None or expires_at <= now:
+            continue
+
+        kick_user_id = subscriber["kick_user_id"]
+        kick_username = subscriber["kick_username"]
+
+        matches = find_kick_subscription_members(
+            members,
+            kick_username
+        )
+
+        if not matches:
+
+            changed = await update_kick_sub_match_state(
+                kick_user_id,
+                "unmatched"
+            )
+
+            if changed:
+                await send_kick_subscription_log(
+                    "unmatched",
+                    kick_username=kick_username,
+                    expires_at=expires_at,
+                    description=(
+                        "No matching Discord nickname "
+                        "was found."
+                    )
+                )
+
+            continue
+
+        if len(matches) > 1:
+
+            changed = await update_kick_sub_match_state(
+                kick_user_id,
+                "conflict"
+            )
+
+            if changed:
+                await send_kick_subscription_log(
+                    "conflict",
+                    kick_username=kick_username,
+                    description=(
+                        f"{len(matches)} Discord members "
+                        "have the same matching nickname. "
+                        "Manual verification is required."
+                    )
+                )
+
+            continue
+
+        member = matches[0]
+
+        # A nickname match is not proof of ownership.
+        # Require an independently verified Discord link.
+        if subscriber["discord_user_id"] != member.id:
+
+            changed = await update_kick_sub_match_state(
+                kick_user_id,
+                f"verification_required:{member.id}"
+            )
+
+            if changed:
+                await send_kick_subscription_log(
+                    "unverified",
+                    kick_username=kick_username,
+                    discord_user_id=member.id,
+                    description=(
+                        "Matching nickname found. "
+                        "Account ownership must be "
+                        "verified before assigning a role."
+                    )
+                )
+
+            continue
+
+        eligible_members[member.id] = subscriber
+
+        await update_kick_sub_match_state(
+            kick_user_id,
+            f"matched:{member.id}"
+        )
+
+    # Assign roles to eligible verified members.
+    for member_id, subscriber in eligible_members.items():
+
+        member = members_by_id[member_id]
+
+        if role in member.roles:
+            continue
+
+        try:
+
+            await member.add_roles(
+                role,
+                reason="Verified active paid KICK subscription"
+            )
+
+            async with aiosqlite.connect(
+                db_path,
+                timeout=30
+            ) as db:
+
+                await db.execute("""
+                    INSERT INTO kick_subscription_settings (
+                        setting_key,
+                        setting_value
+                    )
+                    VALUES (?, ?)
+
+                    ON CONFLICT(setting_key)
+                    DO UPDATE SET
+                        setting_value = excluded.setting_value
+                """, (
+                    f"managed_role:{member_id}",
+                    str(member_id)
+                ))
+
+                await db.commit()
+
+            await send_kick_subscription_log(
+                "role_added",
+                kick_username=subscriber["kick_username"],
+                discord_user_id=member_id,
+                subscribed_at=subscriber["subscribed_at"],
+                renewed_at=subscriber["renewed_at"],
+                expires_at=subscriber["expires_at"]
+            )
+
+        except Exception as e:
+
+            print(
+                f"❌ Subscriber role assignment error "
+                f"for {member_id}: {e}",
+                flush=True
+            )
+
+    # Remove only roles managed by this system.
+    for member_id in managed_ids:
+
+        if member_id in eligible_members:
+            continue
+
+        member = members_by_id.get(member_id)
+
+        try:
+
+            if member and role in member.roles:
+
+                await member.remove_roles(
+                    role,
+                    reason="KICK subscription no longer eligible"
+                )
+
+                await send_kick_subscription_log(
+                    "role_removed",
+                    discord_user_id=member_id,
+                    description=(
+                        "The member no longer meets "
+                        "the verified subscription "
+                        "eligibility requirements."
+                    )
+                )
+
+            async with aiosqlite.connect(
+                db_path,
+                timeout=30
+            ) as db:
+
+                await db.execute("""
+                    DELETE FROM kick_subscription_settings
+                    WHERE setting_key = ?
+                """, (
+                    f"managed_role:{member_id}",
+                ))
+
+                await db.commit()
+
+        except Exception as e:
+
+            print(
+                f"❌ Subscriber role removal error "
+                f"for {member_id}: {e}",
+                flush=True
+            )
+
+# ==========================================
+# KICK SUBSCRIPTION EVENT NOTIFICATIONS
+# ==========================================
+
+async def notify_kick_subscription_events():
+
+    db_path = KICK_SUB_DB_PATH or DB_PATH
+
+    async with aiosqlite.connect(
+        db_path,
+        timeout=30
+    ) as db:
+
+        db.row_factory = aiosqlite.Row
+
+        async with db.execute("""
+            SELECT e.*
+            FROM kick_subscription_events e
+
+            WHERE e.processing_status IN (
+                'unverified',
+                'gift_excluded'
+            )
+
+            AND NOT EXISTS (
+                SELECT 1
+                FROM kick_subscription_settings s
+                WHERE s.setting_key =
+                    'event_notified:' || e.event_id
+            )
+
+            ORDER BY e.event_timestamp ASC
+            LIMIT 100
+
+        """) as cursor:
+
+            events = await cursor.fetchall()
+
+    for event in events:
+
+        data = json.loads(event["payload"])
+
+        if event["processing_status"] == "gift_excluded":
+
+            log_type = "gift"
+
+            description = (
+                "Gift subscription event recorded. "
+                "No paid subscription eligibility granted."
+            )
+
+        else:
+
+            log_type = "unverified"
+
+            if event["event_type"] == "channel.subscription.new":
+
+                description = (
+                    "New subscription detected. "
+                    "Payment type requires verification."
+                )
+
+            else:
+
+                description = (
+                    "Subscription renewal detected. "
+                    "Payment type requires verification."
+                )
+
+        sent = await send_kick_subscription_log(
+            log_type,
+            kick_username=event["kick_username"],
+            expires_at=kick_sub_parse_timestamp(
+                data.get("expires_at")
+            ),
+            description=description
+        )
+
+        if not sent:
+            continue
+
+        async with aiosqlite.connect(
+            db_path,
+            timeout=30
+        ) as db:
+
+            await db.execute("""
+                INSERT OR IGNORE INTO
+                kick_subscription_settings (
+                    setting_key,
+                    setting_value
+                )
+                VALUES (?, ?)
+            """, (
+                f"event_notified:{event['event_id']}",
+                str(int(time.time()))
+            ))
+
+            await db.commit()
+
+
+# ==========================================
+# CHECK SUBSCRIPTION EXPIRATIONS
+# ==========================================
+
+async def expire_kick_subscriptions():
+
+    db_path = KICK_SUB_DB_PATH or DB_PATH
+    now = int(time.time())
+
+    async with aiosqlite.connect(
+        db_path,
+        timeout=30
+    ) as db:
+
+        await db.execute("""
+            UPDATE kick_subscribers
+
+            SET subscription_status = 'expired'
+
+            WHERE subscription_type = 'paid'
+            AND subscription_status = 'active'
+            AND expires_at IS NOT NULL
+            AND expires_at <= ?
+        """, (now,))
+
+        await db.commit()
+
+        db.row_factory = aiosqlite.Row
+
+        async with db.execute("""
+            SELECT s.*
+            FROM kick_subscribers s
+
+            WHERE s.subscription_type = 'paid'
+            AND s.subscription_status = 'expired'
+            AND s.expires_at IS NOT NULL
+
+            AND NOT EXISTS (
+                SELECT 1
+                FROM kick_subscription_settings t
+                WHERE t.setting_key =
+                    'expiration_notified:'
+                    || s.kick_user_id
+                    || ':'
+                    || s.expires_at
+            )
+
+            LIMIT 100
+        """) as cursor:
+
+            expired_subscribers = await cursor.fetchall()
+
+    for subscriber in expired_subscribers:
+
+        sent = await send_kick_subscription_log(
+            "expired",
+            kick_username=subscriber["kick_username"],
+            discord_user_id=subscriber["discord_user_id"],
+            subscribed_at=subscriber["subscribed_at"],
+            renewed_at=subscriber["renewed_at"],
+            expires_at=subscriber["expires_at"],
+            description=(
+                "The verified paid subscription "
+                "has reached its expiration date."
+            )
+        )
+
+        if not sent:
+            continue
+
+        notification_key = (
+            f"expiration_notified:"
+            f"{subscriber['kick_user_id']}:"
+            f"{subscriber['expires_at']}"
+        )
+
+        async with aiosqlite.connect(
+            db_path,
+            timeout=30
+        ) as db:
+
+            await db.execute("""
+                INSERT OR IGNORE INTO
+                kick_subscription_settings (
+                    setting_key,
+                    setting_value
+                )
+                VALUES (?, ?)
+            """, (
+                notification_key,
+                str(now)
+            ))
+
+            await db.commit()
+
+
+# ==========================================
+# KICK SUBSCRIPTION BACKGROUND MONITOR
+# ==========================================
+
+kick_sub_webhook_registered = False
+kick_sub_startup_logged = False
+kick_sub_next_registration_attempt = 0
+
+
+@tasks.loop(seconds=KICK_SUB_CHECK_INTERVAL)
+async def check_kick_subscriptions():
+
+    global kick_sub_webhook_registered
+    global kick_sub_startup_logged
+    global kick_sub_next_registration_attempt
+
+    if not KICK_SUB_ENABLED:
+        return
+
+    # Register webhooks without blocking
+    # the remaining subscription operations.
+    if (
+        not kick_sub_webhook_registered
+        and time.time() >= kick_sub_next_registration_attempt
+    ):
+
+        kick_sub_next_registration_attempt = (
+            time.time() + 300
+        )
+
+        try:
+
+            await register_kick_subscription_events()
+
+            kick_sub_webhook_registered = True
+
+        except Exception as e:
+
+            print(
+                f"❌ Kick webhook registration error: {e}",
+                flush=True
+            )
+
+    # Send startup notification once.
+    if not kick_sub_startup_logged:
+
+        kick_sub_startup_logged = (
+            await send_kick_subscription_log(
+                "startup",
+                description=(
+                    "Subscription monitoring is active.\n"
+                    f"Role management: "
+                    f"{'Enabled' if KICK_SUB_ROLE_ENABLED else 'Disabled'}"
+                )
+            )
+        )
+
+    # Run each operation independently so
+    # one failure does not stop the others.
+    operations = (
+        (
+            "Event retrieval",
+            retrieve_kick_subscription_events
+        ),
+        (
+            "Event processing",
+            process_kick_subscription_events
+        ),
+        (
+            "Event notifications",
+            notify_kick_subscription_events
+        ),
+        (
+            "Expiration check",
+            expire_kick_subscriptions
+        ),
+        (
+            "Role synchronization",
+            sync_kick_subscription_roles
+        )
+    )
+
+    for operation_name, operation in operations:
+
+        try:
+
+            await operation()
+
+        except Exception as e:
+
+            print(
+                f"❌ Kick subscription "
+                f"{operation_name} error: {e}",
+                flush=True
+            )
+
+
+@check_kick_subscriptions.before_loop
+async def before_check_kick_subscriptions():
+
+    await bot.wait_until_ready()
+
+        except Exception as e:
+
+            print(
+                f"❌ Subscriber role removal error "
+                f"for {member_id}: {e}",
+                flush=True
+            )
+
+
+# ==========================================
+# KICK SUBSCRIPTION EVENT NOTIFICATIONS
+# ==========================================
+
+async def notify_kick_subscription_events():
+
+    db_path = KICK_SUB_DB_PATH or DB_PATH
+
+    async with aiosqlite.connect(
+        db_path,
+        timeout=30
+    ) as db:
+
+        db.row_factory = aiosqlite.Row
+
+        async with db.execute("""
+            SELECT e.*
+            FROM kick_subscription_events e
+
+            WHERE e.processing_status IN (
+                'unverified',
+                'gift_excluded'
+            )
+
+            AND NOT EXISTS (
+                SELECT 1
+                FROM kick_subscription_settings s
+                WHERE s.setting_key =
+                    'event_notified:' || e.event_id
+            )
+
+            ORDER BY e.event_timestamp ASC
+            LIMIT 100
+
+        """) as cursor:
+
+            events = await cursor.fetchall()
+
+    for event in events:
+
+        data = json.loads(event["payload"])
+
+        if event["processing_status"] == "gift_excluded":
+
+            log_type = "gift"
+
+            description = (
+                "Gift subscription event recorded. "
+                "No paid subscription eligibility granted."
+            )
+
+        else:
+
+            log_type = "unverified"
+
+            if event["event_type"] == "channel.subscription.new":
+
+                description = (
+                    "New subscription detected. "
+                    "Payment type requires verification."
+                )
+
+            else:
+
+                description = (
+                    "Subscription renewal detected. "
+                    "Payment type requires verification."
+                )
+
+        sent = await send_kick_subscription_log(
+            log_type,
+            kick_username=event["kick_username"],
+            expires_at=kick_sub_parse_timestamp(
+                data.get("expires_at")
+            ),
+            description=description
+        )
+
+        if not sent:
+            continue
+
+        async with aiosqlite.connect(
+            db_path,
+            timeout=30
+        ) as db:
+
+            await db.execute("""
+                INSERT OR IGNORE INTO
+                kick_subscription_settings (
+                    setting_key,
+                    setting_value
+                )
+                VALUES (?, ?)
+            """, (
+                f"event_notified:{event['event_id']}",
+                str(int(time.time()))
+            ))
+
+            await db.commit()
+
+
+# ==========================================
+# CHECK SUBSCRIPTION EXPIRATIONS
+# ==========================================
+
+async def expire_kick_subscriptions():
+
+    db_path = KICK_SUB_DB_PATH or DB_PATH
+    now = int(time.time())
+
+    async with aiosqlite.connect(
+        db_path,
+        timeout=30
+    ) as db:
+
+        await db.execute("""
+            UPDATE kick_subscribers
+
+            SET subscription_status = 'expired'
+
+            WHERE subscription_type = 'paid'
+            AND subscription_status = 'active'
+            AND expires_at IS NOT NULL
+            AND expires_at <= ?
+        """, (now,))
+
+        await db.commit()
+
+        db.row_factory = aiosqlite.Row
+
+        async with db.execute("""
+            SELECT s.*
+            FROM kick_subscribers s
+
+            WHERE s.subscription_type = 'paid'
+            AND s.subscription_status = 'expired'
+            AND s.expires_at IS NOT NULL
+
+            AND NOT EXISTS (
+                SELECT 1
+                FROM kick_subscription_settings t
+                WHERE t.setting_key =
+                    'expiration_notified:'
+                    || s.kick_user_id
+                    || ':'
+                    || s.expires_at
+            )
+
+            LIMIT 100
+        """) as cursor:
+
+            expired_subscribers = await cursor.fetchall()
+
+    for subscriber in expired_subscribers:
+
+        sent = await send_kick_subscription_log(
+            "expired",
+            kick_username=subscriber["kick_username"],
+            discord_user_id=subscriber["discord_user_id"],
+            subscribed_at=subscriber["subscribed_at"],
+            renewed_at=subscriber["renewed_at"],
+            expires_at=subscriber["expires_at"],
+            description=(
+                "The verified paid subscription "
+                "has reached its expiration date."
+            )
+        )
+
+        if not sent:
+            continue
+
+        notification_key = (
+            f"expiration_notified:"
+            f"{subscriber['kick_user_id']}:"
+            f"{subscriber['expires_at']}"
+        )
+
+        async with aiosqlite.connect(
+            db_path,
+            timeout=30
+        ) as db:
+
+            await db.execute("""
+                INSERT OR IGNORE INTO
+                kick_subscription_settings (
+                    setting_key,
+                    setting_value
+                )
+                VALUES (?, ?)
+            """, (
+                notification_key,
+                str(now)
+            ))
+
+            await db.commit()
+
+
+# ==========================================
+# KICK SUBSCRIPTION BACKGROUND MONITOR
+# ==========================================
+
+kick_sub_webhook_registered = False
+kick_sub_startup_logged = False
+kick_sub_next_registration_attempt = 0
+
+
+@tasks.loop(seconds=KICK_SUB_CHECK_INTERVAL)
+async def check_kick_subscriptions():
+
+    global kick_sub_webhook_registered
+    global kick_sub_startup_logged
+    global kick_sub_next_registration_attempt
+
+    if not KICK_SUB_ENABLED:
+        return
+
+    # Register webhooks without blocking
+    # the remaining subscription operations.
+    if (
+        not kick_sub_webhook_registered
+        and time.time() >= kick_sub_next_registration_attempt
+    ):
+
+        kick_sub_next_registration_attempt = (
+            time.time() + 300
+        )
+
+        try:
+
+            await register_kick_subscription_events()
+
+            kick_sub_webhook_registered = True
+
+        except Exception as e:
+
+            print(
+                f"❌ Kick webhook registration error: {e}",
+                flush=True
+            )
+
+    # Send startup notification once.
+    if not kick_sub_startup_logged:
+
+        kick_sub_startup_logged = (
+            await send_kick_subscription_log(
+                "startup",
+                description=(
+                    "Subscription monitoring is active.\n"
+                    f"Role management: "
+                    f"{'Enabled' if KICK_SUB_ROLE_ENABLED else 'Disabled'}"
+                )
+            )
+        )
+
+    # Run each operation independently so
+    # one failure does not stop the others.
+    operations = (
+        (
+            "Event retrieval",
+            retrieve_kick_subscription_events
+        ),
+        (
+            "Event processing",
+            process_kick_subscription_events
+        ),
+        (
+            "Event notifications",
+            notify_kick_subscription_events
+        ),
+        (
+            "Expiration check",
+            expire_kick_subscriptions
+        ),
+        (
+            "Role synchronization",
+            sync_kick_subscription_roles
+        )
+    )
+
+    for operation_name, operation in operations:
+
+        try:
+
+            await operation()
+
+        except Exception as e:
+
+            print(
+                f"❌ Kick subscription "
+                f"{operation_name} error: {e}",
+                flush=True
+            )
+
+
+@check_kick_subscriptions.before_loop
+async def before_check_kick_subscriptions():
+
+    await bot.wait_until_ready()
 
 @check_stream.before_loop
 async def before_check_stream():
@@ -5389,6 +7263,39 @@ async def on_ready():
     if not check_stream.is_running():
         check_stream.start()
         print("▶️ Kick stream checker started")
+
+    # ==========================================
+    # KICK SUBSCRIPTION MANAGER STARTUP
+    # ==========================================
+
+    try:
+        await init_kick_subscription_db()
+
+        if KICK_SUB_ENABLED:
+
+            if not check_kick_subscriptions.is_running():
+
+                check_kick_subscriptions.start()
+
+                print(
+                    "✅ Kick subscription monitor started",
+                    flush=True
+                )
+
+        else:
+
+            print(
+                "ℹ️ Kick subscription monitor disabled",
+                flush=True
+            )
+
+    except Exception as e:
+
+        print(
+            f"❌ Kick subscription manager startup error: {e}",
+            flush=True
+        )
+
 
     if not auto_reminder.is_running():
         auto_reminder.start()
