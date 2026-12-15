@@ -4603,6 +4603,8 @@ async def check_stream():
 
         was_live = is_live
 
+
+
     except Exception as e:
 
         print(f"❌ Kick error: {e}", flush=True)
@@ -4708,6 +4710,66 @@ async def init_kick_subscription_db():
         """)
 
         await db.commit()
+
+    print(
+        "✅ Kick subscription database initialized",
+        flush=True
+    )
+
+# ==========================================
+# KICK API AUTHENTICATION
+# ==========================================
+
+kick_sub_access_token = None
+kick_sub_token_expires_at = 0
+kick_sub_broadcaster_id = None
+
+kick_sub_token_lock = asyncio.Lock()
+
+async def get_kick_sub_access_token():
+    global kick_sub_access_token
+    global kick_sub_token_expires_at
+
+    async with kick_sub_token_lock:
+
+        if (
+                kick_sub_access_token
+                and time.time() < kick_sub_token_expires_at
+        ):
+            return kick_sub_access_token
+
+        if not KICK_CLIENT_ID or not KICK_CLIENT_SECRET:
+            raise RuntimeError(
+                "Missing KICK developer credentials"
+            )
+
+        payload = {
+            "grant_type": "client_credentials",
+            "client_id": KICK_CLIENT_ID,
+            "client_secret": KICK_CLIENT_SECRET
+        }
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                    KICK_TOKEN_URL,
+                    data=payload,
+                    timeout=aiohttp.ClientTimeout(total=30)
+            ) as response:
+                if response.status != 200:
+                    raise RuntimeError(
+                        f"KICK authentication failed: "
+                        f"HTTP {response.status}"
+                    )
+
+                data = await response.json()
+
+        kick_sub_access_token = data["access_token"]
+
+        kick_sub_token_expires_at = (
+                time.time()
+                + int(data.get("expires_in", 3600))
+                - 60
+        )
 
         print(
             "✅ Kick subscription API authenticated",
@@ -5829,314 +5891,6 @@ async def sync_kick_subscription_roles():
                 f"for {member_id}: {e}",
                 flush=True
             )
-
-# ==========================================
-# KICK SUBSCRIPTION EVENT NOTIFICATIONS
-# ==========================================
-
-async def notify_kick_subscription_events():
-
-    db_path = KICK_SUB_DB_PATH or DB_PATH
-
-    async with aiosqlite.connect(
-        db_path,
-        timeout=30
-    ) as db:
-
-        db.row_factory = aiosqlite.Row
-
-        async with db.execute("""
-            SELECT e.*
-            FROM kick_subscription_events e
-
-            WHERE e.processing_status IN (
-                'unverified',
-                'gift_excluded'
-            )
-
-            AND NOT EXISTS (
-                SELECT 1
-                FROM kick_subscription_settings s
-                WHERE s.setting_key =
-                    'event_notified:' || e.event_id
-            )
-
-            ORDER BY e.event_timestamp ASC
-            LIMIT 100
-
-        """) as cursor:
-
-            events = await cursor.fetchall()
-
-    for event in events:
-
-        data = json.loads(event["payload"])
-
-        if event["processing_status"] == "gift_excluded":
-
-            log_type = "gift"
-
-            description = (
-                "Gift subscription event recorded. "
-                "No paid subscription eligibility granted."
-            )
-
-        else:
-
-            log_type = "unverified"
-
-            if event["event_type"] == "channel.subscription.new":
-
-                description = (
-                    "New subscription detected. "
-                    "Payment type requires verification."
-                )
-
-            else:
-
-                description = (
-                    "Subscription renewal detected. "
-                    "Payment type requires verification."
-                )
-
-        sent = await send_kick_subscription_log(
-            log_type,
-            kick_username=event["kick_username"],
-            expires_at=kick_sub_parse_timestamp(
-                data.get("expires_at")
-            ),
-            description=description
-        )
-
-        if not sent:
-            continue
-
-        async with aiosqlite.connect(
-            db_path,
-            timeout=30
-        ) as db:
-
-            await db.execute("""
-                INSERT OR IGNORE INTO
-                kick_subscription_settings (
-                    setting_key,
-                    setting_value
-                )
-                VALUES (?, ?)
-            """, (
-                f"event_notified:{event['event_id']}",
-                str(int(time.time()))
-            ))
-
-            await db.commit()
-
-
-# ==========================================
-# CHECK SUBSCRIPTION EXPIRATIONS
-# ==========================================
-
-async def expire_kick_subscriptions():
-
-    db_path = KICK_SUB_DB_PATH or DB_PATH
-    now = int(time.time())
-
-    async with aiosqlite.connect(
-        db_path,
-        timeout=30
-    ) as db:
-
-        await db.execute("""
-            UPDATE kick_subscribers
-
-            SET subscription_status = 'expired'
-
-            WHERE subscription_type = 'paid'
-            AND subscription_status = 'active'
-            AND expires_at IS NOT NULL
-            AND expires_at <= ?
-        """, (now,))
-
-        await db.commit()
-
-        db.row_factory = aiosqlite.Row
-
-        async with db.execute("""
-            SELECT s.*
-            FROM kick_subscribers s
-
-            WHERE s.subscription_type = 'paid'
-            AND s.subscription_status = 'expired'
-            AND s.expires_at IS NOT NULL
-
-            AND NOT EXISTS (
-                SELECT 1
-                FROM kick_subscription_settings t
-                WHERE t.setting_key =
-                    'expiration_notified:'
-                    || s.kick_user_id
-                    || ':'
-                    || s.expires_at
-            )
-
-            LIMIT 100
-        """) as cursor:
-
-            expired_subscribers = await cursor.fetchall()
-
-    for subscriber in expired_subscribers:
-
-        sent = await send_kick_subscription_log(
-            "expired",
-            kick_username=subscriber["kick_username"],
-            discord_user_id=subscriber["discord_user_id"],
-            subscribed_at=subscriber["subscribed_at"],
-            renewed_at=subscriber["renewed_at"],
-            expires_at=subscriber["expires_at"],
-            description=(
-                "The verified paid subscription "
-                "has reached its expiration date."
-            )
-        )
-
-        if not sent:
-            continue
-
-        notification_key = (
-            f"expiration_notified:"
-            f"{subscriber['kick_user_id']}:"
-            f"{subscriber['expires_at']}"
-        )
-
-        async with aiosqlite.connect(
-            db_path,
-            timeout=30
-        ) as db:
-
-            await db.execute("""
-                INSERT OR IGNORE INTO
-                kick_subscription_settings (
-                    setting_key,
-                    setting_value
-                )
-                VALUES (?, ?)
-            """, (
-                notification_key,
-                str(now)
-            ))
-
-            await db.commit()
-
-
-# ==========================================
-# KICK SUBSCRIPTION BACKGROUND MONITOR
-# ==========================================
-
-kick_sub_webhook_registered = False
-kick_sub_startup_logged = False
-kick_sub_next_registration_attempt = 0
-
-
-@tasks.loop(seconds=KICK_SUB_CHECK_INTERVAL)
-async def check_kick_subscriptions():
-
-    global kick_sub_webhook_registered
-    global kick_sub_startup_logged
-    global kick_sub_next_registration_attempt
-
-    if not KICK_SUB_ENABLED:
-        return
-
-    # Register webhooks without blocking
-    # the remaining subscription operations.
-    if (
-        not kick_sub_webhook_registered
-        and time.time() >= kick_sub_next_registration_attempt
-    ):
-
-        kick_sub_next_registration_attempt = (
-            time.time() + 300
-        )
-
-        try:
-
-            await register_kick_subscription_events()
-
-            kick_sub_webhook_registered = True
-
-        except Exception as e:
-
-            print(
-                f"❌ Kick webhook registration error: {e}",
-                flush=True
-            )
-
-    # Send startup notification once.
-    if not kick_sub_startup_logged:
-
-        kick_sub_startup_logged = (
-            await send_kick_subscription_log(
-                "startup",
-                description=(
-                    "Subscription monitoring is active.\n"
-                    f"Role management: "
-                    f"{'Enabled' if KICK_SUB_ROLE_ENABLED else 'Disabled'}"
-                )
-            )
-        )
-
-    # Run each operation independently so
-    # one failure does not stop the others.
-    operations = (
-        (
-            "Event retrieval",
-            retrieve_kick_subscription_events
-        ),
-        (
-            "Event processing",
-            process_kick_subscription_events
-        ),
-        (
-            "Event notifications",
-            notify_kick_subscription_events
-        ),
-        (
-            "Expiration check",
-            expire_kick_subscriptions
-        ),
-        (
-            "Role synchronization",
-            sync_kick_subscription_roles
-        )
-    )
-
-    for operation_name, operation in operations:
-
-        try:
-
-            await operation()
-
-        except Exception as e:
-
-            print(
-                f"❌ Kick subscription "
-                f"{operation_name} error: {e}",
-                flush=True
-            )
-
-
-@check_kick_subscriptions.before_loop
-async def before_check_kick_subscriptions():
-
-    await bot.wait_until_ready()
-
-        except Exception as e:
-
-            print(
-                f"❌ Subscriber role removal error "
-                f"for {member_id}: {e}",
-                flush=True
-            )
-
 
 # ==========================================
 # KICK SUBSCRIPTION EVENT NOTIFICATIONS
