@@ -2910,194 +2910,360 @@ async def check_and_draw_missed_giveaways():
             print(f"⚠️ Found undrawn giveaway for guild {guild_id}, drawing now...")
             await draw_winners(guild_id, message_id)
 
-@tasks.loop(hours=168)  # every 7 days
-async def collect_slot_owner_tax():
-    now = int(datetime.now(timezone.utc).timestamp())  # current UTC time
+# ------------------ Persistent weekly tasks ------------------
+WEEKLY_INTERVAL_SECONDS = 7 * 24 * 60 * 60
+WEEKLY_TASK_POLL_SECONDS = 30
+WEEKLY_TASK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS weekly_task_schedule (
+    task_name TEXT PRIMARY KEY,
+    last_run_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS weekly_tax_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    scheduled_at INTEGER NOT NULL,
+    destination TEXT NOT NULL,
+    part INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    embed_title TEXT,
+    attempted_at INTEGER,
+    sent_at INTEGER,
+    UNIQUE (guild_id, scheduled_at, destination, part)
+);
+"""
 
-    async with aiosqlite.connect(DB_PATH) as db:
+
+async def ensure_weekly_task_tables():
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+        await db.executescript(WEEKLY_TASK_SCHEMA)
+        await db.commit()
+
+
+def latest_tax_schedule(now: datetime) -> int:
+    """Most recent Tuesday 02:18 UTC (10:18 AM Philippines), including today."""
+    now = now.astimezone(timezone.utc)
+    scheduled = (now - timedelta(days=(now.weekday() - 1) % 7)).replace(
+        hour=2, minute=18, second=0, microsecond=0
+    )
+    if scheduled > now:
+        scheduled -= timedelta(days=7)
+    return int(scheduled.timestamp())
+
+
+def discord_text_length(value: str) -> int:
+    # Count astral emoji as two units, conservatively staying below Discord's limits.
+    return len(value.encode("utf-16-le")) // 2
+
+
+def split_weekly_message(value: str, limit: int = 1800) -> list[str]:
+    """Keep whole lines together where possible; split any oversized line safely."""
+    parts = []
+    current = ""
+    for line in value.splitlines(keepends=True):
+        if discord_text_length(current + line) <= limit:
+            current += line
+            continue
+        if current:
+            parts.append(current.rstrip("\n"))
+            current = ""
+        if discord_text_length(line) <= limit:
+            current = line
+            continue
+        # A single unusually long line can exceed the limit by itself.
+        chars = []
+        units = 0
+        for char in line:
+            size = discord_text_length(char)
+            if units + size > limit:
+                parts.append("".join(chars))
+                chars = []
+                units = 0
+            chars.append(char)
+            units += size
+        current = "".join(chars)
+    if current:
+        parts.append(current.rstrip("\n"))
+    return [part for part in parts if part.strip()]
+
+
+async def queue_weekly_tax_report(db, guild_id, scheduled_at, destination, content, embed_title=None):
+    parts = split_weekly_message(content)
+    for index, part in enumerate(parts, 1):
+        title = embed_title
+        if len(parts) > 1:
+            label = f"Part {index}/{len(parts)}"
+            if title is not None:
+                title = f"{title} — {label}"
+            else:
+                part = f"**Weekly tax — {label}**\n{part}"
+        await db.execute(
+            """INSERT INTO weekly_tax_outbox
+               (guild_id, scheduled_at, destination, part, content, embed_title)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (guild_id, scheduled_at, destination, index, part, title)
+        )
+
+
+async def collect_due_tax_for_guild(guild_id: int, scheduled_at: int) -> bool:
+    # Re-read the marker inside a write transaction to prevent double charges.
+    # Balance changes, transaction logs, prize pool, schedule and queued reports
+    # commit together, or SQLite rolls them all back on failure.
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT guild_id, last_tax_collection FROM game_state") as cur:
-            guilds = await cur.fetchall()
+        await db.execute("BEGIN IMMEDIATE")
+        # If a roll held the lock across the Tuesday boundary, use the newest due week.
+        scheduled_at = max(scheduled_at, latest_tax_schedule(datetime.now(timezone.utc)))
+        async with db.execute(
+            "SELECT last_tax_collection FROM game_state WHERE guild_id=?", (guild_id,)
+        ) as cur:
+            state = await cur.fetchone()
+        if not state or (state["last_tax_collection"] or 0) >= scheduled_at:
+            await db.rollback()
+            return False
 
-        for g in guilds:
-            guild_id = g["guild_id"]
-            last_collected = g["last_tax_collection"] or 0
+        now = int(datetime.now(timezone.utc).timestamp())
+        tax_total = 0
+        tax_details = []
+        repossessed = []  # track repossessions
 
-            # 🔥 Skip if tax collected less than 7 days ago
-            if now - last_collected < 7 * 24 * 3600:
-                print(f"⏩ Skipping tax for guild {guild_id}, already collected this week.")
+        async with db.execute(
+                "SELECT user_id, coins, last_roll FROM players WHERE guild_id=?", (guild_id,)
+        ) as cur:
+            players = await cur.fetchall()
+
+        for p in players:
+            user_id = p["user_id"]
+            current_coins = p["coins"]
+            last_roll = p["last_roll"] or 0
+
+            # Get owned properties
+            async with db.execute(
+                    "SELECT idx FROM properties WHERE guild_id=? AND owner_id=?",
+                    (guild_id, user_id),
+            ) as cur:
+                owned = await cur.fetchall()
+
+            if not owned:
                 continue
 
-            tax_total = 0
-            tax_details = []
-            repossessed = []  # track repossessions
-
-            async with db.execute(
-                    "SELECT user_id, coins, last_roll FROM players WHERE guild_id=?", (guild_id,)
-            ) as cur:
-                players = await cur.fetchall()
-
-            for p in players:
-                user_id = p["user_id"]
-                current_coins = p["coins"]
-                last_roll = p["last_roll"] or 0
-
-                # Get owned properties
-                async with db.execute(
-                        "SELECT idx FROM properties WHERE guild_id=? AND owner_id=?",
-                        (guild_id, user_id),
-                ) as cur:
-                    owned = await cur.fetchall()
-
-                if not owned:
-                    continue
-
-                # Calculate total property value & base 10% tax
-                owned_idxs = [o["idx"] for o in owned]
-                total_value = sum(
-                    next((sq["price"] for sq in SLOT_BOARD if sq["idx"] == idx), 0)
-                    for idx in owned_idxs
-                )
-                tax = int(total_value * 0.1)
-
-                # 🕓 Add inactivity tax: 10 coins per full day since last roll
-                days_since_roll = max(0, (now - last_roll) // 86400)
-                inactivity_tax = days_since_roll * 10
-                total_tax = tax + inactivity_tax
-
-                tax_total += total_tax
-                prop_count = len(owned)
-
-                if current_coins >= total_tax:
-                    # ✅ Player can pay tax
-                    new_balance = current_coins - total_tax
-                    await db.execute(
-                        "UPDATE players SET coins = coins - ? WHERE guild_id=? AND user_id=?",
-                        (total_tax, guild_id, user_id),
-                    )
-                    await add_tx(
-                        db, guild_id, user_id, -total_tax,
-                        f"Weekly Slot Owner Tax (10% + {days_since_roll} days inactivity = {inactivity_tax} Coins)"
-                    )
-                    tax_details.append((user_id, prop_count, tax, inactivity_tax, total_tax, new_balance))
-                else:
-                    # ❌ Player cannot pay → Repo all properties
-                    await db.execute(
-                        "UPDATE players SET coins = coins + ? WHERE guild_id=? AND user_id=?",
-                        (total_value, guild_id, user_id),
-                    )
-                    await add_tx(db, guild_id, user_id, total_value, "Bank repossessed all properties")
-
-                    await db.execute(
-                        "UPDATE properties SET owner_id=NULL WHERE guild_id=? AND owner_id=?",
-                        (guild_id, user_id),
-                    )
-
-                    await db.execute(
-                        "UPDATE players SET coins = coins - ? WHERE guild_id=? AND user_id=?",
-                        (total_tax, guild_id, user_id),
-                    )
-                    await add_tx(
-                        db, guild_id, user_id, -total_tax,
-                        f"Weekly Slot Owner Tax (10% + {days_since_roll} days inactivity = {inactivity_tax} Coins, post-repo)"
-                    )
-
-                    slot_names = [sq["name"] for sq in SLOT_BOARD if sq["idx"] in owned_idxs]
-                    repossessed.append((user_id, slot_names))
-
-                    new_balance = current_coins + total_value - total_tax
-                    tax_details.append((user_id, prop_count, tax, inactivity_tax, total_tax, new_balance))
-
-            # Update total prize pool
-            await db.execute(
-                "UPDATE game_state SET slot_prize_pool = slot_prize_pool + ?, last_tax_collection=? WHERE guild_id=?",
-                (tax_total, now, guild_id),
+            # Calculate total property value & base 10% tax
+            owned_idxs = [o["idx"] for o in owned]
+            total_value = sum(
+                next((sq["price"] for sq in SLOT_BOARD if sq["idx"] == idx), 0)
+                for idx in owned_idxs
             )
-            await db.commit()
+            tax = int(total_value * 0.1)
 
-            # Get updated total pool
-            async with db.execute(
-                    "SELECT slot_prize_pool FROM game_state WHERE guild_id=?", (guild_id,)
-            ) as cur:
-                row = await cur.fetchone()
-                total_pool = row["slot_prize_pool"] if row else tax_total
+            # 🕓 Add inactivity tax: 10 coins per full day since last roll
+            days_since_roll = max(0, (now - last_roll) // 86400)
+            inactivity_tax = days_since_roll * 10
+            total_tax = tax + inactivity_tax
 
-            # Build message
-            breakdown_lines = [
-                f"• <@{uid}> owns **{count} slots** — paid <:coin:1418612412885635206> **${total:,} Coins** "
-                f"(**Tax:** ${base:,} + **Inactivity:** ${idle:,})"
-                for uid, count, base, idle, total, bal in tax_details
-            ]
-            breakdown_msg = "\n".join(breakdown_lines) if breakdown_lines else "No slot owners were taxed this week."
+            tax_total += total_tax
+            prop_count = len(owned)
 
-            # 2️⃣ Transaction Log Channel Message (With Updated Balances)
-            log_lines = [
-                f"📑 <@{uid}>: <:coin:1418612412885635206> -**${total:,.2f}** fee | 💳 **Balance: <:coin:1418612412885635206> ${bal:,.2f}**"
-                for uid, count, base, idle, total, bal in tax_details
-            ]
-            log_breakdown = "\n".join(log_lines) if log_lines else "No transactions processed."
-
-            repo_lines = [
-                f"💥 <@{uid}> had these properties repossessed: {', '.join(slots)}"
-                for uid, slots in repossessed
-            ]
-            if repo_lines:
-                repo_lines.append(
-                    "\n🏷️ All these properties are now **available to purchase** for whoever lands on them first!"
+            if current_coins >= total_tax:
+                # ✅ Player can pay tax
+                new_balance = current_coins - total_tax
+                await db.execute(
+                    "UPDATE players SET coins = coins - ? WHERE guild_id=? AND user_id=?",
+                    (total_tax, guild_id, user_id),
                 )
-            repo_msg = "\n".join(repo_lines) if repo_lines else ""
+                await add_tx(
+                    db, guild_id, user_id, -total_tax,
+                    f"Weekly Slot Owner Tax (10% + {days_since_roll} days inactivity = {inactivity_tax} Coins)"
+                )
+                tax_details.append((user_id, prop_count, tax, inactivity_tax, total_tax, new_balance))
+            else:
+                # ❌ Player cannot pay → Repo all properties
+                await db.execute(
+                    "UPDATE players SET coins = coins + ? WHERE guild_id=? AND user_id=?",
+                    (total_value, guild_id, user_id),
+                )
+                await add_tx(db, guild_id, user_id, total_value, "Bank repossessed all properties")
 
-            async with db.execute(
-                    "SELECT tax_channel_id, transactions_channel_id FROM monopoly_channels WHERE guild_id=?",
-                    (guild_id,)
-            ) as cur:
-                row = await cur.fetchone()
-
-            if not row:
-                continue
-
-            tax_channel_id, transactions_channel_id = row
-
-            channel = bot.get_channel(tax_channel_id) or await bot.fetch_channel(tax_channel_id)
-
-            transactions_channel = bot.get_channel(transactions_channel_id) or await bot.fetch_channel(
-                transactions_channel_id)
-
-            if channel:
-                claimable_share = int(total_pool * 0.25)
-                await channel.send(
-                    f"🏦 **Weekly Slot Owner Tax Collected!**\n"
-                    f"💰 **This Week’s Total Tax:** <:coin:1418612412885635206> ${tax_total:,.2f}\n"
-                    f"🎰 **Total Slot Rewards Prize Pool:** <:coin:1418612412885635206> ${total_pool:,.2f}\n"
-                    f"💵 **Claimable per Reward Card (25%):** <:coin:1418612412885635206> ${claimable_share:,.2f}\n\n"
-                    f"📜 **Breakdown:**\n{breakdown_msg}\n\n"
-                    f"{repo_msg}"
+                await db.execute(
+                    "UPDATE properties SET owner_id=NULL WHERE guild_id=? AND owner_id=?",
+                    (guild_id, user_id),
                 )
 
-                if transactions_channel:
-                    log_embed = discord.Embed(
-                        title="📑 Weekly Slot Owner Tax Collected",
-                        description=f"**All Players balances have been updated:**\n\n{log_breakdown}",
-                        color=0x34495E
+                await db.execute(
+                    "UPDATE players SET coins = coins - ? WHERE guild_id=? AND user_id=?",
+                    (total_tax, guild_id, user_id),
+                )
+                await add_tx(
+                    db, guild_id, user_id, -total_tax,
+                    f"Weekly Slot Owner Tax (10% + {days_since_roll} days inactivity = {inactivity_tax} Coins, post-repo)"
+                )
+
+                slot_names = [sq["name"] for sq in SLOT_BOARD if sq["idx"] in owned_idxs]
+                repossessed.append((user_id, slot_names))
+
+                new_balance = current_coins + total_value - total_tax
+                tax_details.append((user_id, prop_count, tax, inactivity_tax, total_tax, new_balance))
+
+
+        # Preserve the actual collection timestamp for existing database readers.
+        await db.execute(
+            "UPDATE game_state SET slot_prize_pool = slot_prize_pool + ?, last_tax_collection=? WHERE guild_id=?",
+            (tax_total, now, guild_id),
+        )
+        async with db.execute(
+            "SELECT slot_prize_pool FROM game_state WHERE guild_id=?", (guild_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            total_pool = row["slot_prize_pool"] if row else tax_total
+
+        breakdown_lines = [
+            f"• <@{uid}> owns **{count} slots** — paid <:coin:1418612412885635206> **${total:,} Coins** "
+            f"(**Tax:** ${base:,} + **Inactivity:** ${idle:,})"
+            for uid, count, base, idle, total, bal in tax_details
+        ]
+        breakdown_msg = "\n".join(breakdown_lines) if breakdown_lines else "No slot owners were taxed this week."
+
+        log_lines = [
+            f"📑 <@{uid}>: <:coin:1418612412885635206> -**${total:,.2f}** fee | 💳 **Balance: <:coin:1418612412885635206> ${bal:,.2f}**"
+            for uid, count, base, idle, total, bal in tax_details
+        ]
+        log_breakdown = "\n".join(log_lines) if log_lines else "No transactions processed."
+
+        repo_lines = [
+            f"💥 <@{uid}> had these properties repossessed: {', '.join(slots)}"
+            for uid, slots in repossessed
+        ]
+        if repo_lines:
+            repo_lines.append(
+                "\n🏷️ All these properties are now **available to purchase** for whoever lands on them first!"
+            )
+        repo_msg = "\n".join(repo_lines)
+        claimable_share = int(total_pool * 0.25)
+        report = (
+            f"🏦 **Weekly Slot Owner Tax Collected!**\n"
+            f"💰 **This Week’s Total Tax:** <:coin:1418612412885635206> ${tax_total:,.2f}\n"
+            f"🎰 **Total Slot Rewards Prize Pool:** <:coin:1418612412885635206> ${total_pool:,.2f}\n"
+            f"💵 **Claimable per Reward Card (25%):** <:coin:1418612412885635206> ${claimable_share:,.2f}\n\n"
+            f"📜 **Breakdown:**\n{breakdown_msg}"
+        )
+        if repo_msg:
+            report += f"\n\n{repo_msg}"
+
+        # Queue before committing the tax, so a Discord outage cannot lose the report.
+        await queue_weekly_tax_report(db, guild_id, scheduled_at, "tax", report)
+        await queue_weekly_tax_report(
+            db, guild_id, scheduled_at, "transactions",
+            f"**All Players balances have been updated:**\n\n{log_breakdown}",
+            "📑 Weekly Slot Owner Tax Collected"
+        )
+        await db.commit()
+        print(f"[WEEKLY TAX] Collected guild={guild_id}, "
+              f"scheduled={datetime.fromtimestamp(scheduled_at, timezone.utc).isoformat()}, "
+              f"total={tax_total}, owners={len(tax_details)}. Reports queued.", flush=True)
+        return True
+
+
+async def find_previously_sent_tax_part(channel, row):
+    """Recover a send interrupted after Discord accepted it but before SQLite was updated."""
+    after = datetime.fromtimestamp(row["attempted_at"] - 5, timezone.utc)
+    async for message in channel.history(after=after, limit=None, oldest_first=False):
+        if message.author.id != bot.user.id:
+            continue
+        if row["embed_title"] is None:
+            if message.content == row["content"] and not message.embeds:
+                return message
+        elif any(
+            embed.title == row["embed_title"] and embed.description == row["content"]
+            for embed in message.embeds
+        ):
+            return message
+    return None
+
+
+async def deliver_weekly_tax_reports():
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """SELECT o.*, c.tax_channel_id, c.transactions_channel_id
+               FROM weekly_tax_outbox o
+               LEFT JOIN monopoly_channels c ON c.guild_id = o.guild_id
+               WHERE o.sent_at IS NULL ORDER BY o.id"""
+        ) as cur:
+            pending = await cur.fetchall()
+    blocked = set()
+    for row in pending:
+        key = (row["guild_id"], row["scheduled_at"], row["destination"])
+        if key in blocked:
+            continue
+        try:
+            channel_id = row["tax_channel_id"] if row["destination"] == "tax" else row["transactions_channel_id"]
+            if not channel_id:
+                raise RuntimeError(f"No configured {row['destination']} channel")
+            channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+
+            message = None
+            if row["attempted_at"] is not None:
+                # Only scan history for an ambiguous/retried delivery.
+                message = await find_previously_sent_tax_part(channel, row)
+
+            if message is None:
+                async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+                    await db.execute(
+                        "UPDATE weekly_tax_outbox SET attempted_at=? WHERE id=?",
+                        (int(datetime.now(timezone.utc).timestamp()), row["id"])
                     )
-                    await transactions_channel.send(embed=log_embed)
+                    await db.commit()
+                if row["embed_title"] is not None:
+                    embed = discord.Embed(
+                        title=row["embed_title"], description=row["content"], color=0x34495E
+                    )
+                    message = await channel.send(embed=embed)
+                else:
+                    message = await channel.send(row["content"])
+
+            async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+                await db.execute(
+                    "UPDATE weekly_tax_outbox SET sent_at=? WHERE id=?",
+                    (int(message.created_at.timestamp()), row["id"])
+                )
+                await db.commit()
+            print(f"[WEEKLY TAX] Delivered {row['destination']} part {row['part']} "
+                  f"for guild={row['guild_id']}", flush=True)
+        except Exception as error:
+            # Preserve part order in this channel, but let other reports continue.
+            blocked.add(key)
+            print(f"[WEEKLY TAX] Report {row['id']} pending; will retry: "
+                  f"{type(error).__name__}: {error}", flush=True)
+
+
+@tasks.loop(seconds=WEEKLY_TASK_POLL_SECONDS)
+async def collect_slot_owner_tax():
+    try:
+        await ensure_weekly_task_tables()
+        scheduled_at = latest_tax_schedule(datetime.now(timezone.utc))
+        async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+            async with db.execute(
+                "SELECT guild_id FROM game_state WHERE COALESCE(last_tax_collection, 0) < ?",
+                (scheduled_at,)
+            ) as cur:
+                guilds = await cur.fetchall()
+
+        for (guild_id,) in guilds:
+            try:
+                # Avoid changing Monopoly balances during a roll.
+                async with GLOBAL_ROLL_LOCK:
+                    await collect_due_tax_for_guild(guild_id, scheduled_at)
+            except Exception as error:
+                print(f"[WEEKLY TAX] Collection failed guild={guild_id}; will retry: "
+                      f"{type(error).__name__}: {error}", flush=True)
+
+        await deliver_weekly_tax_reports()
+    except Exception as error:
+        print(f"[WEEKLY TAX] Scheduler error; will retry: {type(error).__name__}: {error}", flush=True)
 
 
 @collect_slot_owner_tax.before_loop
 async def before_tax_loop():
     await bot.wait_until_ready()
-
-    now = datetime.now(timezone.utc)  # ✅ Get current time in UTC
-
-    # 🔥 Change target_day from 0 (Monday) to 1 (Tuesday)
-    target_day = 1  # 0 = Monday, 1 = Tuesday, ..., 6 = Sunday
-    days_ahead = (target_day - now.weekday()) % 7
-    next_target = now + timedelta(days=days_ahead)
-    next_target = next_target.replace(hour=2, minute=18, second=0, microsecond=0)
-
-    wait_seconds = (next_target - now).total_seconds()
-    print(f"⏳ Waiting {wait_seconds / 3600:.2f} hours until first tax collection...")
-    await asyncio.sleep(wait_seconds)
+    print("[WEEKLY TAX] Checking every 30 seconds; due Tuesday 02:18 UTC (10:18 AM PHT).", flush=True)
 
 
 @bot.tree.command(name="monopoly_roll", description="Roll the dice and take your turn.")
@@ -6333,24 +6499,87 @@ AUTO_MESSAGE = (
 LB_CHANNEL_ID = 1158852103863795723
 
 
-@tasks.loop(hours=168)
-async def auto_reminder():
-    channel = bot.get_channel(LB_CHANNEL_ID)
-    if channel is None:
-        channel = await bot.fetch_channel(LB_CHANNEL_ID)
+async def get_support_reminder_timestamp():
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+        async with db.execute(
+            "SELECT last_run_at FROM weekly_task_schedule WHERE task_name=?",
+            ("support_reminder",)
+        ) as cur:
+            row = await cur.fetchone()
+    return row[0] if row else None
 
-    await channel.send(AUTO_MESSAGE)
+
+async def save_support_reminder_timestamp(timestamp: int):
+    async with aiosqlite.connect(DB_PATH, timeout=15) as db:
+        await db.execute(
+            """INSERT INTO weekly_task_schedule (task_name, last_run_at) VALUES (?, ?)
+               ON CONFLICT(task_name) DO UPDATE SET last_run_at=MAX(last_run_at, excluded.last_run_at)""",
+            ("support_reminder", timestamp)
+        )
+        await db.commit()
+
+
+async def find_last_support_reminder(channel, after: datetime):
+    # Use the currently configured message and only this bot's own posts.
+    async for message in channel.history(after=after, limit=None, oldest_first=False):
+        if message.author.id == bot.user.id and message.content == AUTO_MESSAGE:
+            return message
+    return None
+
+
+@tasks.loop(seconds=WEEKLY_TASK_POLL_SECONDS)
+async def auto_reminder():
+    try:
+        await ensure_weekly_task_tables()
+        now = int(datetime.now(timezone.utc).timestamp())
+        last_sent = await get_support_reminder_timestamp()
+        if last_sent is not None and now < last_sent + WEEKLY_INTERVAL_SECONDS:
+            return
+
+        channel = bot.get_channel(LB_CHANNEL_ID) or await bot.fetch_channel(LB_CHANNEL_ID)
+
+        if last_sent is None:
+            # Migrate from the old scheduler using actual Discord history.
+            # If no previous post is found, start a new seven-day countdown
+            # instead of pinging everyone immediately on deployment.
+            after = datetime.fromtimestamp(now - 30 * 86400, timezone.utc)
+        else:
+            # Recover a successful send that may have happened just before a crash.
+            after = datetime.fromtimestamp(last_sent, timezone.utc)
+
+        previous = await find_last_support_reminder(channel, after)
+        if previous is not None:
+            observed = math.ceil(previous.created_at.timestamp())
+            if last_sent is None or observed > last_sent:
+                await save_support_reminder_timestamp(observed)
+                last_sent = observed
+                print(f"[SUPPORT REMINDER] Recovered previous post: "
+                      f"{previous.created_at.isoformat()}", flush=True)
+        if last_sent is None:
+            await save_support_reminder_timestamp(now)
+            print("[SUPPORT REMINDER] No previous post found in the last 30 days; "
+                  "first post scheduled in seven days.", flush=True)
+            return
+
+        if now < last_sent + WEEKLY_INTERVAL_SECONDS:
+            return
+
+        # Only the due path posts; restarting the worker does not reset the timer.
+        message = await channel.send(AUTO_MESSAGE)
+        sent_at = math.ceil(message.created_at.timestamp())
+        await save_support_reminder_timestamp(sent_at)
+        print(f"[SUPPORT REMINDER] Sent. Next due: "
+              f"{datetime.fromtimestamp(sent_at + WEEKLY_INTERVAL_SECONDS, timezone.utc).isoformat()}",
+              flush=True)
+    except Exception as error:
+        print(f"[SUPPORT REMINDER] Scheduler error; will retry: "
+              f"{type(error).__name__}: {error}", flush=True)
 
 
 @auto_reminder.before_loop
 async def before_auto_reminder():
     await bot.wait_until_ready()
-
-    channel = bot.get_channel(LB_CHANNEL_ID)
-    if channel is None:
-        channel = await bot.fetch_channel(LB_CHANNEL_ID)
-
-    await channel.send(AUTO_MESSAGE)  # 👈 send immediately on startup
+    print("[SUPPORT REMINDER] Persistent seven-day schedule enabled.", flush=True)
 
 
 # All jokes
