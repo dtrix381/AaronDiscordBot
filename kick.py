@@ -649,7 +649,7 @@ def generate_base_board(
     size: int = 1600,
     margin: int = 80,
     center_override: str = None,
-    include_center: bool = True,      # <-- new flag
+    include_center: bool = False,      # <-- new flag
 ) -> None:
     img = Image.new("RGB", (size, size), BOARD_BG)
     draw = ImageDraw.Draw(img)
@@ -729,7 +729,7 @@ def render_board_with_players(
     guild_players: List[Tuple[int, str, int]], size: int = 1600, margin: int = 80
 ) -> Image.Image:
     # 🔥 Always regenerate instead of loading old PNG
-    generate_base_board(BOARD_IMAGE_PATH, size, margin)
+    generate_base_board(BOARD_IMAGE_PATH, size, margin, include_center=False)
     base = Image.open(BOARD_IMAGE_PATH).copy()
     draw = ImageDraw.Draw(base)
     coords = board_coords(size, margin)
@@ -1031,10 +1031,15 @@ async def render_board_with_players_avatars(
         guild_id: Optional[int] = None,
         force_default_art: bool = False,  # 👈 NEW
 ) -> Image.Image:
-    # Ensure board exists
+    # Ensure the cached board has a blank center
     if not os.path.exists(BOARD_IMAGE_PATH):
         os.makedirs(ASSETS_DIR, exist_ok=True)
-        generate_base_board(BOARD_IMAGE_PATH, size=size, margin=margin)
+        generate_base_board(
+            BOARD_IMAGE_PATH,
+            size=size,
+            margin=margin,
+            include_center=False
+        )
 
     base = Image.open(BOARD_IMAGE_PATH).convert("RGBA").copy()
     coords = board_coords(size, margin)
@@ -1156,7 +1161,10 @@ async def render_board_with_players_avatars(
     art_h = 0
     if force_default_art:
         # Always show default art (used by /monopoly_board)
-        default_art = os.path.join("images", "default_center.png")
+        default_art = os.path.join(ASSETS_DIR, "default_center.png")
+
+        if not os.path.exists(default_art):
+            default_art = os.path.join(ASSETS_DIR, "center_art.png")
         if os.path.exists(default_art):
             try:
                 art_img = Image.open(default_art).convert("RGBA")
@@ -1322,11 +1330,6 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
             await log_transaction(interaction.guild, embed=embed)
 
     sq = SLOT_BOARD[pos]
-
-    # 🎨 Update board center artwork
-    if sq["type"] in ("gamble", "chest"):
-        # Don’t bake in default center art — keep board blank in the middle
-        generate_base_board(BOARD_IMAGE_PATH, include_center=False)
 
     # 🚔 Jail / GotoJail
     if sq["type"] == "gotojail":
@@ -3562,12 +3565,6 @@ async def monopoly_board(interaction: discord.Interaction):
     await interaction.response.defer()
     await ensure_guild_state(interaction.guild_id)
 
-    # monopoly_board command
-    if not os.path.exists(BOARD_IMAGE_PATH):
-        generate_base_board(BOARD_IMAGE_PATH, include_center=True)
-    else:
-        generate_base_board(BOARD_IMAGE_PATH, include_center=True)  # force refresh
-
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
             "SELECT user_id, username, position FROM players WHERE guild_id=?",
@@ -3895,7 +3892,7 @@ async def regen_board(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)  # acknowledge immediately
 
     try:
-        generate_base_board()  # This will overwrite monopoly_board.png
+        generate_base_board(BOARD_IMAGE_PATH, include_center=False)
         await interaction.followup.send("✅ Monopoly board image regenerated!", ephemeral=True)
     except Exception as e:
         await interaction.followup.send(f"⚠️ Error: {e}", ephemeral=True)
@@ -7149,9 +7146,10 @@ async def on_ready():
     await load_monopoly_channels()
     await load_monopoly_role()
     await init_db()
-    if not os.path.exists(BOARD_IMAGE_PATH):
-        os.makedirs(ASSETS_DIR, exist_ok=True)
-        generate_base_board(BOARD_IMAGE_PATH)
+    
+    # Always regenerate a clean base board on startup
+    os.makedirs(ASSETS_DIR, exist_ok=True)
+    generate_base_board(BOARD_IMAGE_PATH, include_center=False)
 
     # 🔄 Restore any active giveaways for today
     async with aiosqlite.connect(DB_PATH) as db:
