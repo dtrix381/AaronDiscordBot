@@ -300,7 +300,7 @@ GAMBLE_CARDS = [
     },
     {
         "name": "Backstep of Mischief — Loki’s Trick",
-        "desc": "Loki Tricked you again! Roll a single die — move backward by its number, and taste my mischief!'",
+        "desc": "Loki tricked you again! Return to your position before the roll, then roll a single die and move backward by its number!",
         "effect": "back_dice",
         "image": "images/loki.png"
     },
@@ -866,6 +866,39 @@ async def announce_redemption(
         print(f"[INFO] Would announce: {announcement}")
 
 
+@dataclass(frozen=True)
+class BalanceUpdate:
+    final_balance: float
+    reached_balance: float
+    redeemed: bool
+
+
+def format_balance_update(
+        result: BalanceUpdate,
+        label: str = "💳 Updated Balance:",
+        format_spec: str = ",.2f",
+        dollar: bool = True,
+        bold: bool = True,
+        coins: bool = True
+) -> str:
+    """Format the reached balance and, only on redemption, the final balance."""
+    coin = "<:coin:1418612412885635206>"
+    if result.redeemed:
+        return (
+            f"{label} {coin} **${result.reached_balance:,.2f} Coins**"
+            f"\n🎉 Redeemed: **$20 Bonus Buy**"
+            f"\n💰 Current Balance: {coin} **${result.final_balance:,.2f} Coins**"
+        )
+
+    # Preserve the original non-redemption display style of each transaction.
+    prefix = "$" if dollar else ""
+    suffix = " Coins" if coins else ""
+    amount = f"{prefix}{result.final_balance:{format_spec}}{suffix}"
+    if bold:
+        amount = f"**{amount}**"
+    return f"{label} {coin} {amount}"
+
+
 async def update_balance(
         db: aiosqlite.Connection,
         guild_id: int,
@@ -874,7 +907,7 @@ async def update_balance(
         reason: str,
         bot_instance: discord.Client = None,
         deferred_redemptions: Optional[List[int]] = None
-) -> int:
+) -> BalanceUpdate:
     await db.execute(
         "UPDATE players SET coins = coins + ? WHERE guild_id=? AND user_id=?",
         (delta, guild_id, user_id)
@@ -893,7 +926,7 @@ async def update_balance(
                 raise RuntimeError(
                     f"Tribute player {user_id} no longer exists"
                 )
-            return 0
+            return BalanceUpdate(0, 0, False)
 
     balance = row[0]
     redeemed = balance >= REDEEM_THRESHOLD
@@ -922,7 +955,11 @@ async def update_balance(
                 db, guild_id, user_id, bot_instance
             )
 
-    return balance
+    return BalanceUpdate(
+        final_balance=STARTING_COINS if redeemed else balance,
+        reached_balance=balance,
+        redeemed=redeemed
+    )
 
 
 async def apply_tribute_balances(
@@ -931,9 +968,10 @@ async def apply_tribute_balances(
         original_balances: dict,
         balances: dict,
         reason: str
-) -> List[int]:
+) -> Dict[int, BalanceUpdate]:
 
     redeemed_users = []
+    redeemed_results = {}
 
     try:
         for uid, projected_balance in balances.items():
@@ -952,11 +990,9 @@ async def apply_tribute_balances(
             )
 
             # Display the actual balance after a redemption reset.
-            balances[uid] = (
-                STARTING_COINS
-                if uid in redeemed_users
-                else actual_balance
-            )
+            balances[uid] = actual_balance.final_balance
+            if actual_balance.redeemed:
+                redeemed_results[uid] = actual_balance
 
         await db.commit()
 
@@ -976,7 +1012,7 @@ async def apply_tribute_balances(
                 flush=True
             )
 
-    return redeemed_users
+    return redeemed_results
 
 async def log_transaction(guild, msg=None, embed=None, file=None):
     tx_channel = bot.get_channel(MONOPOLY_TRANSACTIONS_CHANNEL_ID)
@@ -1358,10 +1394,13 @@ class BuyPassView(discord.ui.View):
 
 
 # ------------------ Core Turn Logic ---------------
-async def process_landing(interaction, db, player_row, roll, double_rent: bool = False, utility_card: bool = False):
+async def process_landing(interaction, db, player_row, roll, double_rent: bool = False, utility_card: bool = False, rent_roll: Optional[int] = None):
     guild_id = interaction.guild_id
     user = interaction.user
     pos = (player_row["position"] + roll) % 40
+
+    # Preserve the dice total for utility rent when a card moves the player.
+    rent_dice_total = roll if rent_roll is None else rent_roll
 
     # ✅ Save new position right away
     await set_position(db, guild_id, user.id, pos)
@@ -1375,7 +1414,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
         # 👤 Show simple message in the rolling channel
         msg = (
             f"🏁 {user.mention} passed **GO** and collected <:coin:1418612412885635206> **$200 Coins**!\n"
-            f"💳 Updated Balance: <:coin:1418612412885635206> **${new_bal:,.2f} Coins**"
+            f"{format_balance_update(new_bal)}"
         )
         await interaction.followup.send(msg)
 
@@ -1384,7 +1423,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
             title="🏁 Passed GO",
             description=(
                 f"{user.mention} passed **GO** and collected <:coin:1418612412885635206> **$200 Coins**!\n\n"
-                f"💳 Updated Balance: <:coin:1418612412885635206> **${new_bal:,.2f} Coins**"
+                f"{format_balance_update(new_bal)}"
             ),
             color=discord.Color.green()
         )
@@ -1444,7 +1483,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
         # 👤 Simple message in the rolling channel
         msg = (
             f"💸 {user.mention} paid <:coin:1418612412885635206> **${-amt} Coins** for **{sq['name']}**.\n"
-            f"💰 Updated Balance: <:coin:1418612412885635206> **${new_bal:,.2f} Coins**"
+            f"{format_balance_update(new_bal, '💰 Updated Balance:')}"
         )
         await interaction.followup.send(msg)
 
@@ -1453,7 +1492,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
             title=f"💸 Tax Paid — {sq['name']}",
             description=(
                 f"{user.mention} paid <:coin:1418612412885635206> **${-amt} Coins** for **{sq['name']}**.\n\n"
-                f"💳 Updated Balance: <:coin:1418612412885635206> **${new_bal:,.2f} Coins**"
+                f"{format_balance_update(new_bal)}"
             ),
             color=discord.Color.red()
         )
@@ -1504,13 +1543,13 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                 f"{desc}\n\n"
                 f"💰 {user.mention} {'gained' if effect > 0 else 'lost'} "
                 f" <:coin:1418612412885635206> **${abs(effect)} Coins**.\n"
-                f"💳 Updated Balance: <:coin:1418612412885635206> **${new_bal:,.2f} Coins**"
+                f"{format_balance_update(new_bal)}"
             )
             await interaction.followup.send(msg)
 
             embed.description += (
                 f"💰 {user.mention} {'gained' if effect > 0 else 'lost'} <:coin:1418612412885635206> **${abs(effect)} Coins**.\n"
-                f"💳 Updated Balance: <:coin:1418612412885635206> **${new_bal:,.2f} Coins**"
+                f"{format_balance_update(new_bal)}"
             )
 
             await log_transaction(interaction.guild, embed=embed, file=file)
@@ -1531,7 +1570,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                 description=(
                     f"✨ **Starlight Princess** moves {user.mention} straight to **GO**\n"
                     f"💰 Collected: <:coin:1418612412885635206> **$200 Coins**\n"
-                    f"💳 Updated Balance: <:coin:1418612412885635206> **${new_bal:,.2f} Coins**"
+                    f"{format_balance_update(new_bal)}"
                 ),
                 color=discord.Color.green()
             )
@@ -1584,7 +1623,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                 description=(
                     f"⚡ By Ze Zeus’s blessing, {user.mention} advances to **Gates of Olympus**!\n"
                     f"{'💰 Collected: <:coin:1418612412885635206> **$200 Coins** for Passing **GO**\n' if reward else ''}"
-                    f"💳 Updated Balance: <:coin:1418612412885635206> **${new_bal:,.2f} Coins**"
+                    f"{format_balance_update(new_bal)}"
                 ),
                 color=discord.Color.gold()
             )
@@ -1686,7 +1725,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                 description=(
                     f"🧟 Rotten zombie hordes drag {user.mention} into **Zombie Carnival**!\n"
                     f"{'💰 Collected: <:coin:1418612412885635206> **$200 Coins** for Passing **GO**\n' if reward else ''}"
-                    f"💳 Updated Balance: <:coin:1418612412885635206> **${new_bal:,.2f} Coins**"
+                    f"{format_balance_update(new_bal)}"
                 ),
                 color=discord.Color.gold()
             )
@@ -1898,7 +1937,10 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
             # --- Trigger landing effect ---
             player_row = await get_player(db, guild_id, user)
             if player_row:
-                await process_landing(interaction, db, player_row, 0)
+                await process_landing(
+                    interaction, db, player_row, 0,
+                    rent_roll=rent_dice_total
+                )
 
             return
 
@@ -2010,7 +2052,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                     f"💸 He takes **$50** from each property you own.\n\n"
                     f"🏠 Properties owned: **{owned_count}**\n"
                     f"💰 Tribute Paid: <:coin:1418612412885635206> **${tribute:,} Coins**\n"
-                    f"💳 Updated Balance: <:coin:1418612412885635206> **${new_bal:,.2f} Coins**\n"
+                    f"{format_balance_update(new_bal)}\n"
                     f"🏦 Slot Prize Pool Updated: <:coin:1418612412885635206> **${new_pool:,} Coins**"
                 ),
                 color=discord.Color.dark_red()
@@ -2056,14 +2098,17 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                 await interaction.followup.send(embed=embed)
                 await log_transaction(interaction.guild, embed=embed)
 
-            # Roll 1 dice for the extra turn
+            # Roll one die for the extra turn
             extra_roll = random.randint(1, 6)
 
-            # Move player forward
-            new_pos = (player_row["position"] + extra_roll) % 40
-            await set_position(db, guild_id, user.id, new_pos)
+            # Use the player's current Bonus Gamble position
+            current_player = await get_player(db, guild_id, user)
+            if not current_player:
+                return
 
-            # Update last_roll for cooldowns etc.
+            new_pos = (current_player["position"] + extra_roll) % 40
+
+            # Preserve the existing roll cooldown behavior
             await db.execute(
                 "UPDATE players SET last_roll=? WHERE guild_id=? AND user_id=?",
                 (int(time.time()), guild_id, user.id)
@@ -2075,10 +2120,8 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                 f"🎲 {user.mention} rolls a **{extra_roll}** and moves to **Tile {new_pos}**!"
             )
 
-            # Trigger the effect of the new tile
-            player_row = await get_player(db, guild_id, user)
-            if player_row:
-                await process_landing(interaction, db, player_row, 0)
+            # Let process_landing move the player and resolve the destination
+            await process_landing(interaction, db, current_player, extra_roll)
 
             return
 
@@ -2132,10 +2175,11 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                 "Pirate Treasure Split Tribute"
             )
 
-            for uid in redeemed_users:
+            for uid, result in redeemed_users.items():
                 tribute_lines.append(
-                    f"🏆 <@{uid}> reached {REDEEM_THRESHOLD:,} Coins and redeemed! "
-                    f"Balance reset to {STARTING_COINS:,} Coins."
+                    f"🏆 <@{uid}> reached {result.reached_balance:,.2f} Coins "
+                    f"and redeemed a $20 Bonus Buy! "
+                    f"Current balance: {result.final_balance:,.2f} Coins."
                 )
 
             # --- Build Embed ---
@@ -2196,7 +2240,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                     f"\n💰 **Total Tax Prize Pool:** <:coin:1418612412885635206> ${pool} Coins\n"
                     f"🎰 {user.mention} claimed **{int(reward_percentage * 100)}% = <:coin:1418612412885635206> ${reward} Coins!**\n"
                     f"🏦 **Remaining Pool:** <:coin:1418612412885635206> ${remaining} Coins\n"
-                    f"💳 **Updated Balance:** <:coin:1418612412885635206> ${new_balance} Coins"
+                    f"{format_balance_update(new_balance, '💳 **Updated Balance:**', format_spec='', bold=False)}"
                 )
             else:
                 embed.description += "\n🎰 The Slot Prize Pool is empty!"
@@ -2304,6 +2348,18 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                                 util_count = (await cur.fetchone())[0]
                             rent = 4 * util_roll if util_count == 1 else 10 * util_roll
 
+                        # Provider rent: same scaling as normal landing
+                        elif sq["type"] == "provider":
+                            idxs = PROPERTY_GROUPS.get("provider", [])
+                            placeholders = ",".join(["?"] * len(idxs))
+                            async with db.execute(
+                                    f"SELECT COUNT(*) FROM properties WHERE guild_id=? AND idx IN ({placeholders}) AND owner_id=?",
+                                    (guild_id, *idxs, owner_id)
+                            ) as cur:
+                                provider_count = (await cur.fetchone())[0]
+
+                            rent = [0, 25, 50, 100, 200][min(provider_count, 4)]
+
                         # Transfer rent reversed
                         new_bal_user = await update_balance(
                             db, guild_id, user.id, rent,
@@ -2320,8 +2376,8 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                             title="👁️ Evil Eyes Curse — Rent Reversal!",
                             description=(
                                 f"<@{owner_id}> pays {user.mention} <:coin:1418612412885635206> **${rent} Coins** for landing on **{sq['name']}**!\n\n"
-                                f"💳 {user.mention} Balance: <:coin:1418612412885635206> ${new_bal_user} Coins\n"
-                                f"💳 <@{owner_id}> Balance: <:coin:1418612412885635206> ${new_bal_owner} Coins"
+                                f"{format_balance_update(new_bal_user, f'💳 {user.mention} Balance:', format_spec='', bold=False)}\n"
+                                f"{format_balance_update(new_bal_owner, f'💳 <@{owner_id}> Balance:', format_spec='', bold=False)}"
                             ),
                             color=discord.Color.dark_purple()
                         )
@@ -2339,17 +2395,22 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                             await interaction.followup.send(embed=pay_embed)
                             await log_transaction(interaction.guild, embed=pay_embed)
                 else:
-                    # Tile unowned → player can buy
-                    await interaction.followup.send(
-                        f"💎 {user.mention}, **{sq['name']}** is unowned!\n"
-                        f"You may purchase it for <:coin:1418612412885635206> ${sq['price']} Coins."
-                    )
+                    # Unowned tile → use the normal Buy/Pass system
+                    player_row = await get_player(db, guild_id, user)
+                    if player_row:
+                        await process_landing(
+                            interaction, db, player_row, 0,
+                            rent_roll=steps
+                        )
 
             else:
                 # --- Special tiles fallback ---
                 player_row = await get_player(db, guild_id, user)
                 if player_row:
-                    await process_landing(interaction, db, player_row, 0)
+                    await process_landing(
+                        interaction, db, player_row, 0,
+                        rent_roll=steps
+                    )
 
             return
 
@@ -2399,10 +2460,20 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                 "Wild Beach Birthday Bash"
             )
 
-            for uid in redeemed_users:
+            for uid, result in redeemed_users.items():
+                if uid == user.id:
+                    continue
                 tribute_lines.append(
-                    f"🏆 <@{uid}> reached {REDEEM_THRESHOLD:,} Coins and redeemed! "
-                    f"Balance reset to {STARTING_COINS:,} Coins."
+                    f"🏆 <@{uid}> reached {result.reached_balance:,.2f} Coins "
+                    f"and redeemed a $20 Bonus Buy! "
+                    f"Current balance: {result.final_balance:,.2f} Coins."
+                )
+
+            if user.id in redeemed_users:
+                birthday_balance = format_balance_update(redeemed_users[user.id])
+            else:
+                birthday_balance = (
+                    f"💳 Updated Balance: <:coin:1418612412885635206> **{balances[user.id]} Coins**"
                 )
 
             # --- Build Embed ---
@@ -2413,7 +2484,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                         f"🥳 Every player donates to the celebration:\n"
                         + "\n".join(tribute_lines)
                         + f"\n\n🎁 {user.mention} received a total of <:coin:1418612412885635206> **${total_donation} Coins**!\n"
-                          f"💳 Updated Balance: <:coin:1418612412885635206> **{balances[user.id]} Coins**"
+                          f"{birthday_balance}"
                 ),
                 color=discord.Color.orange()
             )
@@ -2481,7 +2552,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                     f"🏠 Properties owned: **{owned_count}**\n"
                     f"💰 Hazard Pay: **${50} × {owned_count} = <:coin:1418612412885635206> ${reward} Coins**\n"
                     f"⚖️ Adjusted Payout (due to prize pool): <:coin:1418612412885635206> **${actual_reward} Coins**\n\n"
-                    f"💳 Updated Balance: <:coin:1418612412885635206> **{new_balance} Coins**\n"
+                    f"{format_balance_update(new_balance, format_spec='', dollar=False)}\n"
                     f"🏦 Slot Prize Pool Remaining: <:coin:1418612412885635206> **${remaining} Coins**"
                 ),
                 color=discord.Color.teal()
@@ -2512,8 +2583,13 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
             price = sq.get("price", 100)
             view = BuyPassView(owner_user_id=user.id)
 
+            if roll:
+                arrival = f"🎲 {user.mention} rolled **{roll}** and landed on"
+            else:
+                arrival = f"📍 {user.mention} landed on"
+
             await interaction.followup.send(
-                f"🎲 {user.mention} rolled **{roll}** and landed on **{sq['name']}** (Price: ${price}).\n"
+                f"{arrival} **{sq['name']}** (Price: ${price}).\n"
                 f"Do you want to buy it?",
                 view=view
             )
@@ -2557,7 +2633,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                     title=f"🏠 Property Bought — {sq['name']}",
                     description=(
                         f"{user.mention} purchased **{sq['name']}** for <:coin:1418612412885635206> **${price:,.2f} Coins**!\n\n"
-                        f"💳 Updated Balance: <:coin:1418612412885635206> **${new_bal:,.2f} Coins**\n\n"
+                        f"{format_balance_update(new_bal)}\n\n"
                         f"🏦 Server Projected Weekly Tax (10%): <:coin:1418612412885635206> **${projected_weekly_tax:,.2f} Coins**\n"
                         f"🎰 Slot Rewards Pool: <:coin:1418612412885635206> **${current_pool:,.2f} Coins**\n"
                     ),
@@ -2611,7 +2687,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                 ) as cur:
                     util_count = (await cur.fetchone())[0]
 
-                rent = 4 * roll if util_count == 1 else 10 * roll
+                rent = 4 * rent_dice_total if util_count == 1 else 10 * rent_dice_total
 
         # Provider logic: 1→25, 2→50, 3→100, 4→200
         if sq["type"] == "provider":
@@ -2635,7 +2711,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
         # 👤 Only the payer sees this in the game channel
         payer_msg = (
             f"💰 {user.mention} landed on **{sq['name']}** and paid **${rent}** rent to <@{owner_id}>.\n"
-            f"💳 Updated Balance: <:coin:1418612412885635206> **${payer_bal:,.2f}**"
+            f"{format_balance_update(payer_bal, coins=False)}"
         )
         await interaction.followup.send(payer_msg)
 
@@ -2645,8 +2721,8 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
             description=(
                 f"💸 <@{owner_id}> received **${rent:,.2f}** rent from {user.mention}.\n\n"
                 f"**Updated Balances:**\n"
-                f"💳 <@{owner_id}>: <:coin:1418612412885635206> **${owner_bal:,.2f}**\n"
-                f"💳 {user.mention}: <:coin:1418612412885635206> **${payer_bal:,.2f}**"
+                f"{format_balance_update(owner_bal, f'💳 <@{owner_id}>:', coins=False)}\n"
+                f"{format_balance_update(payer_bal, f'💳 {user.mention}:', coins=False)}"
             ),
             color=discord.Color.gold()
         )
