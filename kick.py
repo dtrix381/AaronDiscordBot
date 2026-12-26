@@ -822,91 +822,161 @@ async def add_tx(db: aiosqlite.Connection, guild_id: int, user_id: int, amount: 
                      (guild_id, user_id, amount, reason, human_now()))
 
 
+async def announce_redemption(
+        db: aiosqlite.Connection,
+        guild_id: int,
+        user_id: int,
+        bot_instance: discord.Client = None
+):
+    announcement = (
+        f"🎉 Congratulations <@{user_id}>! You've reached <:coin:1418612412885635206> **{REDEEM_THRESHOLD} Coins** "
+        f"and redeemed your balance for a **$20 Bonus Buy**! Please open a <#1248876035077046385> to claim your prize! 🎁\n"
+        f"💰 Balance reset to <:coin:1418612412885635206> **{STARTING_COINS}** Coins, and all your properties are now "
+        f"back on the market for anyone to buy!"
+    )
+
+    client = bot_instance or globals().get("bot")
+    channel = None
+
+    if client:
+        guild = client.get_guild(guild_id)
+
+        if guild:
+            async with db.execute(
+                "SELECT redeem_channel_id FROM monopoly_channels WHERE guild_id=?",
+                (guild_id,)
+            ) as cur:
+                ch_row = await cur.fetchone()
+
+            if ch_row and ch_row[0]:
+                channel = guild.get_channel(ch_row[0])
+
+            if not channel:
+                channel = next(
+                    (
+                        c for c in guild.text_channels
+                        if c.permissions_for(guild.me).send_messages
+                    ),
+                    None
+                )
+
+    if channel:
+        await channel.send(announcement)
+    else:
+        print(f"[INFO] Would announce: {announcement}")
+
+
 async def update_balance(
         db: aiosqlite.Connection,
         guild_id: int,
         user_id: int,
         delta: int,
         reason: str,
-        bot_instance: discord.Client = None
+        bot_instance: discord.Client = None,
+        deferred_redemptions: Optional[List[int]] = None
 ) -> int:
-    # Update player's coin balance
     await db.execute(
         "UPDATE players SET coins = coins + ? WHERE guild_id=? AND user_id=?",
         (delta, guild_id, user_id)
     )
+
     await add_tx(db, guild_id, user_id, delta, reason)
 
-    # Fetch updated balance
     async with db.execute(
-            "SELECT coins FROM players WHERE guild_id=? AND user_id=?",
-            (guild_id, user_id)
+        "SELECT coins FROM players WHERE guild_id=? AND user_id=?",
+        (guild_id, user_id)
     ) as cur:
         row = await cur.fetchone()
-        if not row:
-            return 0
-        balance = row[0]
 
-    # 🔥 Auto-redeem if threshold is met
-    if balance >= REDEEM_THRESHOLD:
-        # Reset player's coins
+        if not row:
+            if deferred_redemptions is not None:
+                raise RuntimeError(
+                    f"Tribute player {user_id} no longer exists"
+                )
+            return 0
+
+    balance = row[0]
+    redeemed = balance >= REDEEM_THRESHOLD
+
+    if redeemed:
         await db.execute(
             "UPDATE players SET coins = ? WHERE guild_id=? AND user_id=?",
             (STARTING_COINS, guild_id, user_id)
         )
 
-        # Make all player's properties unowned
         await db.execute(
             "UPDATE properties SET owner_id = NULL WHERE guild_id=? AND owner_id=?",
             (guild_id, user_id)
         )
 
-        # Save DB changes first
-        await db.commit()
-
-        # 🔥 Send an announcement
-        announcement = (
-            f"🎉 Congratulations <@{user_id}>! You've reached <:coin:1418612412885635206> **{REDEEM_THRESHOLD} Coins** "
-            f"and redeemed your balance for a **$20 Bonus Buy**! Please open a <#1248876035077046385> to claim your prize! 🎁\n"
-            f"💰 Balance reset to <:coin:1418612412885635206> **{STARTING_COINS}** Coins, and all your properties are now "
-            f"back on the market for anyone to buy!"
-        )
-
-        # Use passed bot_instance or fall back to global 'bot'
-        client = bot_instance or globals().get("bot")
-        channel = None
-
-        if client:
-            guild = client.get_guild(guild_id)
-            if guild:
-                # Query redeem_channel_id directly from your database
-                async with db.execute(
-                    "SELECT redeem_channel_id FROM monopoly_channels WHERE guild_id=?",
-                    (guild_id,)
-                ) as cur:
-                    ch_row = await cur.fetchone()
-
-                if ch_row and ch_row[0]:
-                    channel = guild.get_channel(ch_row[0])
-
-                # Fallback to first available text channel if redeem_channel_id is empty/invalid
-                if not channel:
-                    channel = next(
-                        (c for c in guild.text_channels if c.permissions_for(guild.me).send_messages),
-                        None
-                    )
-
-        if channel:
-            await channel.send(announcement)
-        else:
-            print(f"[INFO] Would announce: {announcement}")
-
+    if deferred_redemptions is not None:
+        # Tribute transfers must all commit together.
+        if redeemed:
+            deferred_redemptions.append(user_id)
     else:
+        # Normal balance updates preserve existing behavior.
         await db.commit()
+
+        if redeemed:
+            await announce_redemption(
+                db, guild_id, user_id, bot_instance
+            )
 
     return balance
 
 
+async def apply_tribute_balances(
+        db: aiosqlite.Connection,
+        guild_id: int,
+        original_balances: dict,
+        balances: dict,
+        reason: str
+) -> List[int]:
+
+    redeemed_users = []
+
+    try:
+        for uid, projected_balance in balances.items():
+            delta = projected_balance - original_balances[uid]
+
+            if delta == 0:
+                continue
+
+            actual_balance = await update_balance(
+                db,
+                guild_id,
+                uid,
+                delta,
+                reason,
+                deferred_redemptions=redeemed_users
+            )
+
+            # Display the actual balance after a redemption reset.
+            balances[uid] = (
+                STARTING_COINS
+                if uid in redeemed_users
+                else actual_balance
+            )
+
+        await db.commit()
+
+    except Exception:
+        await db.rollback()
+        raise
+
+    # Announce only after every transfer and redemption has committed.
+    for uid in redeemed_users:
+        try:
+            await announce_redemption(db, guild_id, uid)
+
+        except Exception as error:
+            print(
+                f"[REDEMPTION] Announcement failed for guild {guild_id}, "
+                f"user {uid}: {error}",
+                flush=True
+            )
+
+    return redeemed_users
 
 async def log_transaction(guild, msg=None, embed=None, file=None):
     tx_channel = bot.get_channel(MONOPOLY_TRANSACTIONS_CHANNEL_ID)
@@ -2028,6 +2098,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
 
             now = human_now()
             balances = {row[0]: row[1] for row in all_players}  # coins
+            original_balances = balances.copy()
             jailed_status = {row[0]: row[2] for row in all_players}
 
             total_tribute = 0
@@ -2055,13 +2126,17 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
             # Deduct from drawer
             balances[user.id] -= total_tribute
 
-            # Write back to DB
-            for uid, new_balance in balances.items():
-                await db.execute(
-                    "UPDATE players SET coins=? WHERE guild_id=? AND user_id=?",
-                    (new_balance, guild_id, uid)
+            # Apply all transfers and automatic redemptions together.
+            redeemed_users = await apply_tribute_balances(
+                db, guild_id, original_balances, balances,
+                "Pirate Treasure Split Tribute"
+            )
+
+            for uid in redeemed_users:
+                tribute_lines.append(
+                    f"🏆 <@{uid}> reached {REDEEM_THRESHOLD:,} Coins and redeemed! "
+                    f"Balance reset to {STARTING_COINS:,} Coins."
                 )
-            await db.commit()
 
             # --- Build Embed ---
             embed = discord.Embed(
@@ -2294,6 +2369,7 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
 
             now = human_now()
             balances = {row[0]: row[1] for row in all_players}
+            original_balances = balances.copy()
             jailed_status = {row[0]: row[2] for row in all_players}
 
             total_donation = 0
@@ -2317,13 +2393,17 @@ async def process_landing(interaction, db, player_row, roll, double_rent: bool =
                     + (" (⚖️ Jailed x2)" if donation == 20 else "")
                 )
 
-            # Write updated balances back to DB
-            for uid, new_balance in balances.items():
-                await db.execute(
-                    "UPDATE players SET coins=? WHERE guild_id=? AND user_id=?",
-                    (new_balance, guild_id, uid)
+            # Apply all transfers and automatic redemptions together.
+            redeemed_users = await apply_tribute_balances(
+                db, guild_id, original_balances, balances,
+                "Wild Beach Birthday Bash"
+            )
+
+            for uid in redeemed_users:
+                tribute_lines.append(
+                    f"🏆 <@{uid}> reached {REDEEM_THRESHOLD:,} Coins and redeemed! "
+                    f"Balance reset to {STARTING_COINS:,} Coins."
                 )
-            await db.commit()
 
             # --- Build Embed ---
             embed = discord.Embed(
