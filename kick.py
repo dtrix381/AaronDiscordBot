@@ -416,7 +416,7 @@ CHEST_CARDS = [
     },
     {
         "name": "Twisted Lab Experiment Fee",
-        "desc": "The mad scientist from Twisted Lab demands: ‘Knowledge has a price!’ Pay <:coin:1418612412885635206> $75 Coins for his warped coaching session.",
+        "desc": "The mad scientist from Twisted Lab demands: ‘Knowledge has a price!’ Pay <:coin:1418612412885635206> $125 Coins for his warped coaching session.",
         "effect": -125,
         "image": "images/twisted_lab.png"
     },
